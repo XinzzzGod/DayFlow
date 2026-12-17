@@ -25,7 +25,16 @@
         </nav>
 
         <div class="admin-sidebar-footer">
-            <span id="admin-account-name">Administrator</span>
+            <button type="button" class="admin-profile-trigger"
+                id="admin-profile-open" aria-haspopup="dialog"
+                aria-controls="admin-profile-modal">
+                <span class="admin-profile-avatar" id="admin-profile-avatar"
+                    aria-hidden="true">A</span>
+                <span class="admin-profile-copy">
+                    <strong id="admin-account-name">Administrator</strong>
+                    <span>DayFlow Administrator</span>
+                </span>
+            </button>
             <button type="button" class="admin-logout" id="admin-logout">Logout</button>
         </div>
     </aside>
@@ -61,13 +70,20 @@
                     <strong id="stat-admins">0</strong>
                 </article>
                 <article class="admin-stat-card">
-                    <span>Total Aktivitas</span>
+                    <span>Total Aktivitas &amp; Tugas</span>
                     <strong id="stat-activities">0</strong>
                 </article>
             </div>
             <section class="admin-content-card">
-                <h2>Ringkasan</h2>
-                <p>Gunakan menu untuk mengelola akun dan memantau aktivitas pengguna.</p>
+                <div class="admin-section-heading">
+                    <div>
+                        <h2>Ringkasan</h2>
+                        <p>Gunakan menu untuk mengelola akun dan memantau aktivitas pengguna.</p>
+                    </div>
+                    <button type="button" class="admin-refresh" id="admin-backup">
+                        Unduh Backup DB
+                    </button>
+                </div>
             </section>
         </section>
 
@@ -90,6 +106,7 @@
                                 <th>Gmail</th>
                                 <th>Role</th>
                                 <th>Terdaftar</th>
+                                <th>Login Terakhir</th>
                                 <th>Aksi</th>
                             </tr>
                         </thead>
@@ -110,14 +127,26 @@
                         Muat ulang
                     </button>
                 </div>
+                <div class="admin-log-filters">
+                    <label for="admin-activity-search">Cari aktivitas</label>
+                    <input type="search" id="admin-activity-search"
+                        placeholder="Cari nama, email, atau judul aktivitas">
+                    <label for="admin-activity-type-filter">Kategori</label>
+                    <select id="admin-activity-type-filter">
+                        <option value="all">Semua</option>
+                        <option value="Daily Activity">Daily Activity</option>
+                        <option value="Task Management">Task Management</option>
+                    </select>
+                </div>
                 <div class="admin-table-wrap">
                     <table class="admin-table">
                         <thead>
                             <tr>
+                                <th>Jenis</th>
                                 <th>Pengguna</th>
                                 <th>Gmail</th>
-                                <th>Aktivitas</th>
-                                <th>Jadwal</th>
+                                <th>Judul</th>
+                                <th>Waktu / Deadline</th>
                                 <th>Status</th>
                             </tr>
                         </thead>
@@ -128,7 +157,44 @@
         </section>
     </main>
 
+    <div class="admin-profile-backdrop" id="admin-profile-modal" hidden>
+        <section class="admin-profile-dialog" role="dialog" aria-modal="true"
+            aria-labelledby="admin-profile-title">
+            <header class="admin-profile-dialog-header">
+                <div>
+                    <p class="admin-profile-eyebrow">DAYFLOW ADMINISTRATOR</p>
+                    <h2 id="admin-profile-title">Ganti Foto Profil</h2>
+                </div>
+                <button type="button" class="admin-profile-close"
+                    id="admin-profile-close" aria-label="Tutup pengaturan foto profil">
+                    ×
+                </button>
+            </header>
+            <div class="admin-profile-preview-row">
+                <span class="admin-profile-avatar admin-profile-preview"
+                    id="admin-profile-preview" aria-label="Pratinjau foto profil">A</span>
+                <strong id="admin-profile-preview-name">Administrator</strong>
+            </div>
+            <form id="admin-avatar-form" class="admin-avatar-form">
+                <label for="admin-avatar-file">Pilih foto JPEG, PNG, atau WEBP</label>
+                <input type="file" id="admin-avatar-file"
+                    accept="image/jpeg,image/png,image/webp" required>
+                <p class="admin-profile-hint">Ukuran maksimal 2 MB.</p>
+                <div class="admin-profile-actions">
+                    <button type="button" class="admin-profile-cancel"
+                        id="admin-profile-cancel">Batal</button>
+                    <button type="submit" class="admin-profile-save">
+                        Simpan Foto Profil
+                    </button>
+                </div>
+                <p class="admin-profile-status" id="admin-profile-status"
+                    role="status" aria-live="polite"></p>
+            </form>
+        </section>
+    </div>
+
     <script src="js/api-config.js"></script>
+    <script src="js/avatar-image.js"></script>
     <script src="js/admin.js"></script>
 </body>
 </html>

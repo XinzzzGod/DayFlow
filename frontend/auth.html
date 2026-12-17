@@ -97,12 +97,21 @@
                 </div>
             </div>
 
-            <button type="submit" class="auth-submit">Buat akun</button>
+            <div class="auth-field" id="register-otp-field" hidden>
+                <label for="register-otp">Kode OTP</label>
+                <input type="text" id="register-otp" name="otp"
+                    placeholder="Masukkan 6 digit kode" inputmode="numeric"
+                    autocomplete="one-time-code" maxlength="6" minlength="6"
+                    pattern="[0-9]{6}">
+                <button type="button" class="auth-otp-resend"
+                    id="register-resend-otp">Kirim ulang kode</button>
+            </div>
+
+            <button type="submit" class="auth-submit" id="register-submit">
+                Kirim Kode OTP
+            </button>
         </form>
 
-        <p class="auth-admin-link">
-            Administrator? <a href="admin-login.html">Masuk melalui portal admin</a>
-        </p>
     </main>
 
     <script src="js/api-config.js"></script>

@@ -1,5 +1,6 @@
 const adminSessionKey = "dayflow-admin-session";
 const adminApiBaseUrl = window.DAYFLOW_API_BASE_URL;
+const adminLoginEndpoint = adminApiBaseUrl + "/api/admin/login";
 const adminLoginForm = document.getElementById("admin-login-form");
 const adminLoginNotice = document.getElementById("admin-login-notice");
 const adminLoginTheme = document.getElementById("admin-login-theme");
@@ -44,7 +45,7 @@ adminLoginForm.addEventListener("submit", async function(event) {
 
     let response;
     try {
-        response = await fetch(adminApiBaseUrl + "/api/admin/login", {
+        response = await fetch(adminLoginEndpoint, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
@@ -53,7 +54,9 @@ adminLoginForm.addEventListener("submit", async function(event) {
             })
         });
     } catch (error) {
-        adminLoginNotice.textContent = "Tidak dapat menghubungi backend DayFlow.";
+        console.error("Gagal menghubungi backend:", adminLoginEndpoint, error);
+        adminLoginNotice.textContent =
+            "Tidak dapat menghubungi backend DayFlow di " + adminLoginEndpoint;
         adminLoginNotice.hidden = false;
         submitButton.disabled = false;
         return;

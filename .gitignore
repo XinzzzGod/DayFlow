@@ -22,3 +22,8 @@ Thumbs.db
 # File sementara
 *.log
 *.tmp
+
+#Database & Uploads
+database/dayflow.db*
+database/uploads/avatars/*
+!database/uploads/avatars/.gitkeep

@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <condition_variable>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -19,6 +22,7 @@
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "httplib.h"
@@ -33,14 +37,32 @@ namespace {
 const char* kAdminEmail = "admin@dayflow.com";
 const char* kAdminPassword = "dayflowadmin404";
 const char* kPreviousAdminPassword = "admin123";
+const char* kSmtpEmail = "dayflowadmin@gmail.com";
+const char* kBrevoApiKey = "isi_apikey_brevo_kamu";
 const char* kPasswordScheme = "pbkdf2_sha256";
 const ULONG kPasswordIterations = 120000;
 const ULONG kSaltLength = 16;
 const ULONG kPasswordHashLength = 32;
+const unsigned int kMaxLoginAttempts = 5;
+const unsigned int kMaxOtpRequests = 5;
+const std::chrono::seconds kRateLimitWindow(600);
+const size_t kMaxAvatarBytes = 2 * 1024 * 1024;
+const size_t kAvatarMultipartOverhead = 64 * 1024;
+const long long kNameChangeCooldownSeconds = 7 * 24 * 60 * 60;
 
 sqlite3* g_database = NULL;
+std::string g_databasePath;
+std::string g_avatarDirectory;
 std::mutex g_databaseMutex;
 std::mutex g_sessionsMutex;
+std::mutex g_pendingOtpsMutex;
+std::mutex g_rateLimitMutex;
+std::mutex g_reminderMutex;
+std::condition_variable g_reminderCondition;
+bool g_reminderStopRequested = false;
+std::thread g_reminderThread;
+std::mutex g_activeServerMutex;
+httplib::Server* g_activeServer = NULL;
 
 struct Session {
     sqlite3_int64 userId;
@@ -50,6 +72,26 @@ struct Session {
 };
 
 std::map<std::string, Session> g_sessions;
+
+struct PendingOtp {
+    std::string name;
+    std::string email;
+    std::string passwordHash;
+    std::string otpCode;
+    unsigned int failedAttempts;
+    std::chrono::steady_clock::time_point expiresAt;
+};
+
+std::map<std::string, PendingOtp> g_pendingOtps;
+std::map<std::string, std::chrono::steady_clock::time_point> g_otpLastSent;
+
+struct RateLimitWindow {
+    unsigned int attempts;
+    std::chrono::steady_clock::time_point startedAt;
+};
+
+std::map<std::string, RateLimitWindow> g_loginRateLimits;
+std::map<std::string, RateLimitWindow> g_otpRateLimits;
 
 class WindowsCrypto {
 public:
@@ -67,14 +109,13 @@ public:
           random_(NULL),
           derive_(NULL) {
         if (library_ != NULL) {
-            open_ = reinterpret_cast<OpenAlgorithmFn>(
-                GetProcAddress(library_, "BCryptOpenAlgorithmProvider"));
-            close_ = reinterpret_cast<CloseAlgorithmFn>(
-                GetProcAddress(library_, "BCryptCloseAlgorithmProvider"));
-            random_ = reinterpret_cast<GenerateRandomFn>(
-                GetProcAddress(library_, "BCryptGenRandom"));
-            derive_ = reinterpret_cast<DerivePbkdf2Fn>(
-                GetProcAddress(library_, "BCryptDeriveKeyPBKDF2"));
+            open_ = loadFunction<OpenAlgorithmFn>(
+                "BCryptOpenAlgorithmProvider");
+            close_ = loadFunction<CloseAlgorithmFn>(
+                "BCryptCloseAlgorithmProvider");
+            random_ = loadFunction<GenerateRandomFn>("BCryptGenRandom");
+            derive_ = loadFunction<DerivePbkdf2Fn>(
+                "BCryptDeriveKeyPBKDF2");
         }
     }
 
@@ -124,6 +165,19 @@ public:
     }
 
 private:
+    template <typename Function>
+    Function loadFunction(const char* name) const {
+        FARPROC address = GetProcAddress(library_, name);
+        Function function = NULL;
+        static_assert(
+            sizeof(function) == sizeof(address),
+            "Windows function pointers must have equal sizes");
+        if (address != NULL) {
+            std::memcpy(&function, &address, sizeof(function));
+        }
+        return function;
+    }
+
     HMODULE library_;
     OpenAlgorithmFn open_;
     CloseAlgorithmFn close_;
@@ -161,6 +215,16 @@ std::string normalizeEmail(const std::string& email) {
 bool validEmail(const std::string& email) {
     if (email.empty() || email.size() > 254) {
         return false;
+    }
+    for (size_t index = 0; index < email.size(); ++index) {
+        unsigned char character =
+            static_cast<unsigned char>(email[index]);
+        if (std::isspace(character) || character < 32 || character == 127 ||
+            email[index] == '"' || email[index] == '<' ||
+            email[index] == '>' || email[index] == ',' ||
+            email[index] == ';' || email[index] == '\\') {
+            return false;
+        }
     }
     std::string::size_type at = email.find('@');
     return at != std::string::npos && at > 0 &&
@@ -271,6 +335,312 @@ std::string createToken() {
     return hexEncode(bytes, sizeof(bytes));
 }
 
+bool createOtpCode(std::string& code) {
+    const uint64_t range = static_cast<uint64_t>(1) << 32;
+    const uint64_t acceptedRange = range - range % 1000000;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        unsigned char bytes[4];
+        if (!g_crypto.randomBytes(bytes, sizeof(bytes))) {
+            return false;
+        }
+        uint32_t value =
+            (static_cast<uint32_t>(bytes[0]) << 24) |
+            (static_cast<uint32_t>(bytes[1]) << 16) |
+            (static_cast<uint32_t>(bytes[2]) << 8) |
+            static_cast<uint32_t>(bytes[3]);
+        if (static_cast<uint64_t>(value) >= acceptedRange) {
+            continue;
+        }
+
+        std::string digits = std::to_string(value % 1000000);
+        code.assign(6 - digits.size(), '0');
+        code += digits;
+        return true;
+    }
+    return false;
+}
+
+bool brevoConfigurationReady() {
+    std::string apiKey = kBrevoApiKey;
+    return validEmail(kSmtpEmail) &&
+        !apiKey.empty() && apiKey != "ISI_API_KEY_BREVO_KAMU";
+}
+
+std::string escapeCurlConfigValue(const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (size_t index = 0; index < value.size(); ++index) {
+        if (value[index] == '\\' || value[index] == '"') {
+            escaped.push_back('\\');
+        }
+        escaped.push_back(value[index]);
+    }
+    return escaped;
+}
+
+std::string quoteWindowsArgument(const std::string& value) {
+    std::string quoted = "\"";
+    size_t backslashes = 0;
+    for (size_t index = 0; index < value.size(); ++index) {
+        if (value[index] == '\\') {
+            ++backslashes;
+        } else if (value[index] == '"') {
+            quoted.append(backslashes * 2 + 1, '\\');
+            quoted.push_back('"');
+            backslashes = 0;
+        } else {
+            quoted.append(backslashes, '\\');
+            backslashes = 0;
+            quoted.push_back(value[index]);
+        }
+    }
+    quoted.append(backslashes * 2, '\\');
+    quoted.push_back('"');
+    return quoted;
+}
+
+bool writeTemporaryBrevoJson(
+    const std::string& name,
+    const std::string& recipient,
+    const std::string& subject,
+    const std::string& htmlContent,
+    std::string& path,
+    std::string& error) {
+    char temporaryDirectory[MAX_PATH];
+    DWORD directoryLength =
+        GetTempPathA(MAX_PATH, temporaryDirectory);
+    if (directoryLength == 0 || directoryLength >= MAX_PATH) {
+        error = "Tidak dapat menentukan folder sementara email.";
+        return false;
+    }
+
+    char temporaryFile[MAX_PATH];
+    if (GetTempFileNameA(
+            temporaryDirectory, "dfo", 0, temporaryFile) == 0) {
+        error = "Tidak dapat membuat file email sementara.";
+        return false;
+    }
+    path = temporaryFile;
+
+    json payload;
+    payload["sender"] = json{
+        {"name", "DayFlow"},
+        {"email", kSmtpEmail}
+    };
+    payload["to"] = json::array({
+        json{
+            {"email", recipient},
+            {"name", name}
+        }
+    });
+    payload["subject"] = subject;
+    payload["htmlContent"] = htmlContent;
+
+    std::ofstream payloadFile(
+        path.c_str(), std::ios::out | std::ios::binary);
+    if (!payloadFile) {
+        DeleteFileA(path.c_str());
+        error = "Tidak dapat menulis file JSON sementara untuk email.";
+        return false;
+    }
+    payloadFile << payload.dump();
+    payloadFile.close();
+    if (!payloadFile) {
+        DeleteFileA(path.c_str());
+        error = "Gagal menyimpan JSON email verifikasi.";
+        return false;
+    }
+    return true;
+}
+
+void printCurlErrorOutput(const std::string& path) {
+    std::ifstream output(path.c_str(), std::ios::in | std::ios::binary);
+    if (!output) {
+        std::cerr << "Tidak dapat membaca output error curl.exe." << std::endl;
+        return;
+    }
+
+    std::ostringstream contents;
+    contents << output.rdbuf();
+    std::string text = contents.str();
+    if (text.empty()) {
+        std::cerr << "curl.exe tidak memberikan detail error tambahan."
+                  << std::endl;
+        return;
+    }
+    std::cerr << "Output error curl.exe:" << std::endl << text;
+}
+
+bool sendBrevoEmail(
+    const std::string& name,
+    const std::string& recipient,
+    const std::string& subject,
+    const std::string& htmlContent,
+    std::string& error) {
+    if (!brevoConfigurationReady()) {
+        error = "Konfigurasi Brevo API belum diisi di backend/main.cpp.";
+        return false;
+    }
+
+    std::string payloadPath;
+    if (!writeTemporaryBrevoJson(
+            name, recipient, subject, htmlContent, payloadPath, error)) {
+        return false;
+    }
+
+    const std::string curlConfig =
+        "url = \"https://api.brevo.com/v3/smtp/email\"\n"
+        "header = \"accept: application/json\"\n"
+        "header = \"api-key: " +
+        escapeCurlConfigValue(kBrevoApiKey) +
+        "\"\n"
+        "header = \"content-type: application/json\"\n";
+    std::string command =
+        "curl.exe -s -S -f --ssl-no-revoke --connect-timeout 15 "
+        "--max-time 25 -X POST --config - --data-binary @" +
+        quoteWindowsArgument(payloadPath);
+    std::vector<char> commandLine(command.begin(), command.end());
+    commandLine.push_back('\0');
+
+    SECURITY_ATTRIBUTES security;
+    security.nLength = sizeof(security);
+    security.lpSecurityDescriptor = NULL;
+    security.bInheritHandle = TRUE;
+    char temporaryDirectory[MAX_PATH];
+    DWORD directoryLength =
+        GetTempPathA(MAX_PATH, temporaryDirectory);
+    if (directoryLength == 0 || directoryLength >= MAX_PATH) {
+        DeleteFileA(payloadPath.c_str());
+        error = "Tidak dapat menentukan folder output sementara curl.exe.";
+        return false;
+    }
+    char curlOutputPath[MAX_PATH];
+    if (GetTempFileNameA(
+            temporaryDirectory, "dfo", 0, curlOutputPath) == 0) {
+        DeleteFileA(payloadPath.c_str());
+        error = "Tidak dapat membuat file output sementara curl.exe.";
+        return false;
+    }
+    HANDLE curlOutput = CreateFileA(
+        curlOutputPath, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        &security, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
+    if (curlOutput == INVALID_HANDLE_VALUE) {
+        DWORD errorCode = GetLastError();
+        DeleteFileA(curlOutputPath);
+        DeleteFileA(payloadPath.c_str());
+        error = "Tidak dapat membuka file output curl.exe (Windows error " +
+            std::to_string(errorCode) + ").";
+        return false;
+    }
+
+    HANDLE childInput = NULL;
+    HANDLE parentInput = NULL;
+    if (!CreatePipe(&childInput, &parentInput, &security, 0) ||
+        !SetHandleInformation(parentInput, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD errorCode = GetLastError();
+        CloseHandle(curlOutput);
+        DeleteFileA(curlOutputPath);
+        if (childInput != NULL) {
+            CloseHandle(childInput);
+        }
+        if (parentInput != NULL) {
+            CloseHandle(parentInput);
+        }
+        DeleteFileA(payloadPath.c_str());
+        error = "Tidak dapat menyiapkan curl.exe (Windows error " +
+            std::to_string(errorCode) + ").";
+        return false;
+    }
+
+    STARTUPINFOA startup;
+    ZeroMemory(&startup, sizeof(startup));
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = childInput;
+    startup.hStdOutput = curlOutput;
+    startup.hStdError = curlOutput;
+    PROCESS_INFORMATION process;
+    ZeroMemory(&process, sizeof(process));
+    BOOL started = CreateProcessA(
+        NULL, commandLine.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW,
+        NULL, NULL, &startup, &process);
+    CloseHandle(childInput);
+    childInput = NULL;
+    CloseHandle(curlOutput);
+
+    if (!started) {
+        DWORD errorCode = GetLastError();
+        CloseHandle(parentInput);
+        DeleteFileA(curlOutputPath);
+        DeleteFileA(payloadPath.c_str());
+        error = "Tidak dapat menjalankan curl.exe (Windows error " +
+            std::to_string(errorCode) + ").";
+        return false;
+    }
+
+    size_t offset = 0;
+    bool configWritten = true;
+    while (offset < curlConfig.size()) {
+        DWORD written = 0;
+        DWORD remaining = static_cast<DWORD>(
+            std::min<size_t>(
+                curlConfig.size() - offset,
+                static_cast<size_t>(MAXDWORD)));
+        if (!WriteFile(
+                parentInput, curlConfig.data() + offset,
+                remaining, &written, NULL) ||
+            written == 0) {
+            configWritten = false;
+            break;
+        }
+        offset += written;
+    }
+    CloseHandle(parentInput);
+
+    DWORD waitResult = WaitForSingleObject(process.hProcess, 30000);
+    if (waitResult == WAIT_TIMEOUT) {
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(process.hProcess, INFINITE);
+    }
+    DWORD exitCode = 1;
+    GetExitCodeProcess(process.hProcess, &exitCode);
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    if (!configWritten || waitResult != WAIT_OBJECT_0 || exitCode != 0) {
+        printCurlErrorOutput(curlOutputPath);
+    }
+    DeleteFileA(curlOutputPath);
+    DeleteFileA(payloadPath.c_str());
+
+    if (!configWritten) {
+        error = "Gagal memberikan konfigurasi Brevo kepada curl.exe.";
+        return false;
+    }
+    if (waitResult != WAIT_OBJECT_0) {
+        error = "Waktu pengiriman email OTP habis.";
+        return false;
+    }
+    if (exitCode != 0) {
+        error = "curl.exe gagal mengirim email verifikasi melalui Brevo (exit code " +
+            std::to_string(exitCode) + ").";
+        return false;
+    }
+    return true;
+}
+
+bool sendOtpEmail(
+    const std::string& name,
+    const std::string& recipient,
+    const std::string& code,
+    std::string& error) {
+    const std::string htmlContent =
+        "<html><body><p>Kode verifikasi DayFlow Anda: <strong>" +
+        code +
+        "</strong></p><p>Kode ini berlaku selama 5 menit.</p></body></html>";
+    return sendBrevoEmail(
+        name, recipient, "Kode Verifikasi OTP DayFlow", htmlContent, error);
+}
+
 std::string joinPath(const std::string& left, const std::string& right) {
     if (left.empty()) {
         return right;
@@ -297,6 +667,25 @@ bool isDirectory(const std::string& path) {
     DWORD attributes = GetFileAttributesA(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
         (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+bool ensureDirectoryExists(const std::string& path) {
+    if (path.empty() || path == parentPath(path)) {
+        return false;
+    }
+    if (isDirectory(path)) {
+        return true;
+    }
+
+    const std::string parent = parentPath(path);
+    if (!parent.empty() && !isDirectory(parent) &&
+        !ensureDirectoryExists(parent)) {
+        return false;
+    }
+    if (CreateDirectoryA(path.c_str(), NULL)) {
+        return true;
+    }
+    return GetLastError() == ERROR_ALREADY_EXISTS && isDirectory(path);
 }
 
 std::string currentDirectory() {
@@ -434,6 +823,8 @@ struct User {
     std::string email;
     std::string passwordHash;
     std::string role;
+    std::string avatarUrl;
+    std::string lastNameChangeAt;
 };
 
 json publicUser(const User& user) {
@@ -441,25 +832,36 @@ json publicUser(const User& user) {
         {"id", user.id},
         {"nama", user.name},
         {"email", user.email},
-        {"role", user.role}
+        {"role", user.role},
+        {"avatar_url", user.avatarUrl},
+        {"last_name_change_at", user.lastNameChangeAt}
     };
 }
 
 json sessionResponse(const User& user, const std::string& token) {
-    return json{{"token", token}, {"user", publicUser(user)}};
+    return json{
+        {"session_token", token},
+        {"token", token},
+        {"user", publicUser(user)}
+    };
 }
 
 bool createSession(
     const User& user,
     std::string& token) {
-    token = createToken();
-    if (token.empty()) {
-        return false;
-    }
     Session session = {user.id, user.name, user.email, user.role};
-    std::lock_guard<std::mutex> lock(g_sessionsMutex);
-    g_sessions[token] = session;
-    return true;
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        token = createToken();
+        if (token.empty()) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(g_sessionsMutex);
+        if (g_sessions.find(token) == g_sessions.end()) {
+            g_sessions[token] = session;
+            return true;
+        }
+    }
+    return false;
 }
 
 std::string bearerToken(const httplib::Request& request) {
@@ -512,6 +914,49 @@ void revokeUserSessions(sqlite3_int64 userId) {
     }
 }
 
+bool ensureColumnExists(
+    const std::string& table,
+    const std::string& column,
+    const std::string& definition) {
+    Statement columns = prepareStatement(
+        g_database, "PRAGMA table_info(" + table + ")");
+    if (!columns) {
+        return false;
+    }
+
+    bool found = false;
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(columns.get())) == SQLITE_ROW) {
+        if (columnText(columns.get(), 1) == column) {
+            found = true;
+            break;
+        }
+    }
+    if (step != SQLITE_ROW && step != SQLITE_DONE) {
+        std::cerr << "Gagal memeriksa kolom " << table << "."
+                  << column << ": " << sqlite3_errmsg(g_database)
+                  << std::endl;
+        return false;
+    }
+    if (found) {
+        return true;
+    }
+
+    const std::string alter =
+        "ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition;
+    char* error = NULL;
+    if (sqlite3_exec(g_database, alter.c_str(), NULL, NULL, &error) !=
+        SQLITE_OK) {
+        std::cerr << "Gagal menambahkan kolom " << table << "." << column
+                  << ": "
+                  << (error == NULL ? sqlite3_errmsg(g_database) : error)
+                  << std::endl;
+        sqlite3_free(error);
+        return false;
+    }
+    return true;
+}
+
 bool initializeDatabase(const std::string& root) {
     std::string databaseDirectory = joinPath(root, "database");
     if (!isDirectory(databaseDirectory) &&
@@ -522,7 +967,16 @@ bool initializeDatabase(const std::string& root) {
         return false;
     }
 
+    g_avatarDirectory = joinPath(
+        joinPath(databaseDirectory, "uploads"), "avatars");
+    if (!ensureDirectoryExists(g_avatarDirectory)) {
+        std::cerr << "Tidak dapat membuat direktori avatar: "
+                  << g_avatarDirectory << std::endl;
+        return false;
+    }
+
     std::string databasePath = joinPath(databaseDirectory, "dayflow.db");
+    g_databasePath = databasePath;
     if (sqlite3_open(databasePath.c_str(), &g_database) != SQLITE_OK) {
         std::cerr << "Tidak dapat membuka SQLite database: "
                   << (g_database == NULL ? "unknown error"
@@ -558,6 +1012,16 @@ bool initializeDatabase(const std::string& root) {
                   << (error == NULL ? sqlite3_errmsg(g_database) : error)
                   << std::endl;
         sqlite3_free(error);
+        return false;
+    }
+
+    if (!ensureColumnExists("users", "last_login_at", "TEXT DEFAULT ''") ||
+        !ensureColumnExists("users", "avatar_url", "TEXT DEFAULT ''") ||
+        !ensureColumnExists(
+            "users", "last_name_change_at", "TEXT DEFAULT ''") ||
+        !ensureColumnExists("tasks", "reminder_sent", "INTEGER DEFAULT 0") ||
+        !ensureColumnExists(
+            "activities", "reminder_sent", "INTEGER DEFAULT 0")) {
         return false;
     }
 
@@ -640,6 +1104,65 @@ bool readCredentials(
     return true;
 }
 
+std::string rateLimitKey(
+    const std::string& clientAddress,
+    const std::string& email) {
+    return clientAddress + '\n' + email;
+}
+
+bool reserveRateLimitAttempt(
+    std::map<std::string, RateLimitWindow>& limits,
+    const std::string& key,
+    unsigned int maximumAttempts,
+    int& waitSeconds) {
+    std::chrono::steady_clock::time_point now =
+        std::chrono::steady_clock::now();
+    waitSeconds = 0;
+    std::lock_guard<std::mutex> lock(g_rateLimitMutex);
+
+    for (std::map<std::string, RateLimitWindow>::iterator entry =
+             limits.begin();
+         entry != limits.end();) {
+        if (now - entry->second.startedAt >= kRateLimitWindow) {
+            entry = limits.erase(entry);
+        } else {
+            ++entry;
+        }
+    }
+
+    std::map<std::string, RateLimitWindow>::iterator entry =
+        limits.find(key);
+    if (entry == limits.end()) {
+        limits[key] = RateLimitWindow{1, now};
+        return true;
+    }
+    if (entry->second.attempts >= maximumAttempts) {
+        long long remainingMilliseconds =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                kRateLimitWindow - (now - entry->second.startedAt)).count();
+        waitSeconds = static_cast<int>(
+            std::max<long long>(1, (remainingMilliseconds + 999) / 1000));
+        return false;
+    }
+
+    ++entry->second.attempts;
+    return true;
+}
+
+void resetRateLimitAttempt(
+    std::map<std::string, RateLimitWindow>& limits,
+    const std::string& key) {
+    std::lock_guard<std::mutex> lock(g_rateLimitMutex);
+    limits.erase(key);
+}
+
+std::string waitDurationMessage(int waitSeconds) {
+    int minutes = waitSeconds / 60;
+    int seconds = waitSeconds % 60;
+    return std::to_string(minutes) + " menit " +
+        std::to_string(seconds) + " detik";
+}
+
 void handleLogin(
     const httplib::Request& request,
     httplib::Response& response,
@@ -652,13 +1175,25 @@ void handleLogin(
         return;
     }
 
+    const std::string limitKey = rateLimitKey(request.remote_addr, email);
+    int waitSeconds = 0;
+    if (!reserveRateLimitAttempt(
+            g_loginRateLimits, limitKey, kMaxLoginAttempts, waitSeconds)) {
+        sendError(
+            response, 429,
+            "Terlalu banyak percobaan login. Coba lagi dalam " +
+                waitDurationMessage(waitSeconds) + ".");
+        return;
+    }
+
     User user;
     bool foundUser = false;
     {
         std::lock_guard<std::mutex> lock(g_databaseMutex);
         Statement query = prepareStatement(
             g_database,
-            "SELECT id, nama, email, password, role FROM users "
+            "SELECT id, nama, email, password, role, avatar_url, "
+            "last_name_change_at FROM users "
             "WHERE email = ? LIMIT 1");
         if (!query || !bindText(query.get(), 1, email)) {
             sendError(response, 500, "Tidak dapat memeriksa akun.");
@@ -671,6 +1206,8 @@ void handleLogin(
             user.email = columnText(query.get(), 2);
             user.passwordHash = columnText(query.get(), 3);
             user.role = columnText(query.get(), 4);
+            user.avatarUrl = columnText(query.get(), 5);
+            user.lastNameChangeAt = columnText(query.get(), 6);
             foundUser = true;
         } else if (step != SQLITE_DONE) {
             std::cerr << "Login query failed: "
@@ -696,11 +1233,27 @@ void handleLogin(
         return;
     }
 
+    {
+        std::lock_guard<std::mutex> lock(g_databaseMutex);
+        Statement update = prepareStatement(
+            g_database,
+            "UPDATE users SET last_login_at = datetime('now', 'localtime') "
+            "WHERE id = ?");
+        if (!update ||
+            sqlite3_bind_int64(update.get(), 1, user.id) != SQLITE_OK ||
+            sqlite3_step(update.get()) != SQLITE_DONE ||
+            sqlite3_changes(g_database) != 1) {
+            sendError(response, 500, "Tidak dapat mencatat login terakhir.");
+            return;
+        }
+    }
+
     std::string token;
     if (!createSession(user, token)) {
         sendError(response, 500, "Tidak dapat membuat sesi login.");
         return;
     }
+    resetRateLimitAttempt(g_loginRateLimits, limitKey);
     user.passwordHash.clear();
     sendJson(response, 200, sessionResponse(user, token));
 }
@@ -747,6 +1300,38 @@ bool validTime(const std::string& value) {
     return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59;
 }
 
+bool readStatus(
+    const json& body,
+    httplib::Response& response,
+    int& status) {
+    status = 0;
+    json::const_iterator field = body.find("status");
+    if (field == body.end()) {
+        return true;
+    }
+    if (field->is_boolean()) {
+        status = field->get<bool>() ? 1 : 0;
+    } else if (field->is_number_unsigned()) {
+        unsigned long long value = field->get<unsigned long long>();
+        if (value > 1) {
+            sendError(response, 400, "Status harus 0 atau 1.");
+            return false;
+        }
+        status = static_cast<int>(value);
+    } else if (field->is_number_integer()) {
+        long long value = field->get<long long>();
+        if (value < 0 || value > 1) {
+            sendError(response, 400, "Status harus 0 atau 1.");
+            return false;
+        }
+        status = static_cast<int>(value);
+    } else {
+        sendError(response, 400, "Status harus 0 atau 1.");
+        return false;
+    }
+    return true;
+}
+
 struct ActivityInput {
     std::string title;
     std::string description;
@@ -781,32 +1366,47 @@ bool readActivityInput(
         return false;
     }
 
-    activity.status = 0;
-    json::const_iterator status = body.find("status");
-    if (status != body.end()) {
-        if (status->is_boolean()) {
-            activity.status = status->get<bool>() ? 1 : 0;
-        } else if (status->is_number_unsigned()) {
-            unsigned long long value =
-                status->get<unsigned long long>();
-            if (value > 1) {
-                sendError(response, 400, "Status aktivitas harus 0 atau 1.");
-                return false;
-            }
-            activity.status = static_cast<int>(value);
-        } else if (status->is_number_integer()) {
-            long long value = status->get<long long>();
-            if (value < 0 || value > 1) {
-                sendError(response, 400, "Status aktivitas harus 0 atau 1.");
-                return false;
-            }
-            activity.status = static_cast<int>(value);
-        } else {
-            sendError(response, 400, "Status aktivitas harus 0 atau 1.");
-            return false;
-        }
+    return readStatus(body, response, activity.status);
+}
+
+bool validDeadline(const std::string& value) {
+    return value.size() == 16 && value[10] == 'T' &&
+        validDate(value.substr(0, 10)) &&
+        validTime(value.substr(11, 5));
+}
+
+struct TaskInput {
+    std::string title;
+    std::string description;
+    std::string priority;
+    std::string deadline;
+    int status;
+};
+
+bool readTaskInput(
+    const json& body,
+    httplib::Response& response,
+    TaskInput& task) {
+    if (!stringField(body, "title", task.title) ||
+        !stringField(body, "description", task.description, false) ||
+        !stringField(body, "priority", task.priority) ||
+        !stringField(body, "deadline", task.deadline)) {
+        sendError(response, 400, "Data tugas tidak lengkap atau tidak valid.");
+        return false;
     }
-    return true;
+
+    task.title = trim(task.title);
+    task.description = trim(task.description);
+    if (task.title.empty() || task.title.size() > 200 ||
+        task.description.size() > 2000 ||
+        (task.priority != "Tinggi" &&
+         task.priority != "Sedang" &&
+         task.priority != "Rendah") ||
+        !validDeadline(task.deadline)) {
+        sendError(response, 400, "Periksa nama, prioritas, dan deadline tugas.");
+        return false;
+    }
+    return readStatus(body, response, task.status);
 }
 
 int checkOverlap(
@@ -852,6 +1452,392 @@ json activityFromRow(sqlite3_stmt* statement) {
     };
 }
 
+json taskFromRow(sqlite3_stmt* statement) {
+    return json{
+        {"id", sqlite3_column_int64(statement, 0)},
+        {"user_id", sqlite3_column_int64(statement, 1)},
+        {"title", columnText(statement, 2)},
+        {"description", columnText(statement, 3)},
+        {"priority", columnText(statement, 4)},
+        {"deadline", columnText(statement, 5)},
+        {"status", sqlite3_column_int(statement, 6)},
+        {"created_at", columnText(statement, 7)}
+    };
+}
+
+std::string escapeHtml(const std::string& value) {
+    std::string escaped;
+    escaped.reserve(value.size());
+    for (size_t index = 0; index < value.size(); ++index) {
+        switch (value[index]) {
+        case '&':
+            escaped += "&amp;";
+            break;
+        case '<':
+            escaped += "&lt;";
+            break;
+        case '>':
+            escaped += "&gt;";
+            break;
+        case '"':
+            escaped += "&quot;";
+            break;
+        case '\'':
+            escaped += "&#39;";
+            break;
+        default:
+            escaped.push_back(value[index]);
+            break;
+        }
+    }
+    return escaped;
+}
+
+struct DueReminder {
+    bool isTask;
+    sqlite3_int64 id;
+    std::string name;
+    std::string email;
+    std::string title;
+    std::string dueAt;
+};
+
+bool loadDueReminders(std::vector<DueReminder>& reminders) {
+    std::lock_guard<std::mutex> lock(g_databaseMutex);
+    Statement query = prepareStatement(
+        g_database,
+        "SELECT reminder_type, id, nama, email, title, due_at FROM ("
+        "SELECT 'task' AS reminder_type, t.id, u.nama, u.email, t.title, "
+        "replace(t.deadline, 'T', ' ') AS due_at "
+        "FROM tasks t JOIN users u ON u.id = t.user_id "
+        "WHERE t.status = 0 AND t.reminder_sent = 0 "
+        "UNION ALL "
+        "SELECT 'activity' AS reminder_type, a.id, u.nama, u.email, a.title, "
+        "a.activity_date || ' ' || a.start_time AS due_at "
+        "FROM activities a JOIN users u ON u.id = a.user_id "
+        "WHERE a.status = 0 AND a.reminder_sent = 0"
+        ") AS due_items "
+        "WHERE datetime(due_at) >= datetime('now', 'localtime') "
+        "AND datetime(due_at) <= datetime('now', 'localtime', '+60 minutes') "
+        "ORDER BY datetime(due_at)");
+    if (!query) {
+        return false;
+    }
+
+    int step = SQLITE_OK;
+    while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+        DueReminder reminder;
+        reminder.isTask = columnText(query.get(), 0) == "task";
+        reminder.id = sqlite3_column_int64(query.get(), 1);
+        reminder.name = columnText(query.get(), 2);
+        reminder.email = columnText(query.get(), 3);
+        reminder.title = columnText(query.get(), 4);
+        reminder.dueAt = columnText(query.get(), 5);
+        reminders.push_back(reminder);
+    }
+    if (step != SQLITE_DONE) {
+        std::cerr << "Gagal memeriksa deadline pengingat: "
+                  << sqlite3_errmsg(g_database) << std::endl;
+        return false;
+    }
+    return true;
+}
+
+bool markReminderSent(const DueReminder& reminder) {
+    std::lock_guard<std::mutex> lock(g_databaseMutex);
+    const std::string sql = reminder.isTask
+        ? "UPDATE tasks SET reminder_sent = 1 "
+          "WHERE id = ? AND status = 0 AND reminder_sent = 0 "
+          "AND replace(deadline, 'T', ' ') = ?"
+        : "UPDATE activities SET reminder_sent = 1 "
+          "WHERE id = ? AND status = 0 AND reminder_sent = 0 "
+          "AND (activity_date || ' ' || start_time) = ?";
+    Statement update = prepareStatement(g_database, sql);
+    return update &&
+        sqlite3_bind_int64(update.get(), 1, reminder.id) == SQLITE_OK &&
+        bindText(update.get(), 2, reminder.dueAt) &&
+        sqlite3_step(update.get()) == SQLITE_DONE;
+}
+
+bool reminderStopRequested() {
+    std::lock_guard<std::mutex> lock(g_reminderMutex);
+    return g_reminderStopRequested;
+}
+
+void sendDueReminders() {
+    std::vector<DueReminder> reminders;
+    if (!loadDueReminders(reminders)) {
+        return;
+    }
+
+    for (size_t index = 0; index < reminders.size(); ++index) {
+        if (reminderStopRequested()) {
+            return;
+        }
+        const DueReminder& reminder = reminders[index];
+        const std::string itemType =
+            reminder.isTask ? "tugas" : "aktivitas";
+        const std::string subject =
+            "Pengingat DayFlow: " + reminder.title;
+        const std::string htmlContent =
+            "<html><body><p>Halo " + escapeHtml(reminder.name) +
+            ",</p><p>" + (reminder.isTask ? "Tugas" : "Aktivitas") +
+            " <strong>" + escapeHtml(reminder.title) +
+            "</strong> akan segera tiba pada " +
+            escapeHtml(reminder.dueAt) +
+            ".</p></body></html>";
+        std::string error;
+        if (!sendBrevoEmail(
+                reminder.name, reminder.email, subject, htmlContent, error)) {
+            std::cerr << "Pengiriman pengingat " << itemType << " "
+                      << reminder.id << " gagal: " << error << std::endl;
+            continue;
+        }
+        if (!markReminderSent(reminder)) {
+            std::cerr << "Pengingat " << itemType << " " << reminder.id
+                      << " terkirim tetapi statusnya gagal diperbarui."
+                      << std::endl;
+        }
+    }
+}
+
+void reminderWorker() {
+    while (true) {
+        sendDueReminders();
+
+        std::unique_lock<std::mutex> lock(g_reminderMutex);
+        if (g_reminderCondition.wait_for(
+                lock, std::chrono::seconds(60),
+                []() { return g_reminderStopRequested; })) {
+            return;
+        }
+    }
+}
+
+void startReminderWorker() {
+    {
+        std::lock_guard<std::mutex> lock(g_reminderMutex);
+        g_reminderStopRequested = false;
+    }
+    g_reminderThread = std::thread(reminderWorker);
+}
+
+void requestReminderWorkerStop() {
+    {
+        std::lock_guard<std::mutex> lock(g_reminderMutex);
+        g_reminderStopRequested = true;
+    }
+    g_reminderCondition.notify_all();
+}
+
+void stopReminderWorker() {
+    requestReminderWorkerStop();
+    if (g_reminderThread.joinable()) {
+        g_reminderThread.join();
+    }
+}
+
+BOOL WINAPI handleServerConsoleControl(DWORD controlType) {
+    if (controlType != CTRL_C_EVENT &&
+        controlType != CTRL_BREAK_EVENT &&
+        controlType != CTRL_CLOSE_EVENT &&
+        controlType != CTRL_SHUTDOWN_EVENT) {
+        return FALSE;
+    }
+
+    requestReminderWorkerStop();
+    std::lock_guard<std::mutex> lock(g_activeServerMutex);
+    if (g_activeServer != NULL) {
+        g_activeServer->stop();
+    }
+    return TRUE;
+}
+
+bool reserveOtpRequest(
+    const std::string& email,
+    httplib::Response& response,
+    std::chrono::steady_clock::time_point& requestedAt) {
+    requestedAt = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(g_pendingOtpsMutex);
+
+    for (std::map<std::string, PendingOtp>::iterator pending =
+             g_pendingOtps.begin();
+         pending != g_pendingOtps.end();) {
+        if (pending->second.expiresAt <= requestedAt) {
+            pending = g_pendingOtps.erase(pending);
+        } else {
+            ++pending;
+        }
+    }
+    for (std::map<std::string, std::chrono::steady_clock::time_point>::iterator
+             sent = g_otpLastSent.begin();
+         sent != g_otpLastSent.end();) {
+        if (requestedAt - sent->second >= std::chrono::minutes(10)) {
+            sent = g_otpLastSent.erase(sent);
+        } else {
+            ++sent;
+        }
+    }
+
+    std::map<std::string, std::chrono::steady_clock::time_point>::const_iterator
+        previous = g_otpLastSent.find(email);
+    if (previous != g_otpLastSent.end() &&
+        requestedAt - previous->second < std::chrono::seconds(60)) {
+        long long remainingMilliseconds =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::seconds(60) -
+                (requestedAt - previous->second)).count();
+        int waitSeconds = static_cast<int>(
+            std::max<long long>(1, (remainingMilliseconds + 999) / 1000));
+        sendError(
+            response, 429,
+            "Tunggu " + waitDurationMessage(waitSeconds) +
+                " sebelum meminta kode OTP berikutnya.");
+        return false;
+    }
+    g_otpLastSent[email] = requestedAt;
+    return true;
+}
+
+void releaseOtpRequest(
+    const std::string& email,
+    const std::chrono::steady_clock::time_point& requestedAt) {
+    std::lock_guard<std::mutex> lock(g_pendingOtpsMutex);
+    std::map<std::string, std::chrono::steady_clock::time_point>::iterator
+        sent = g_otpLastSent.find(email);
+    if (sent != g_otpLastSent.end() && sent->second == requestedAt) {
+        g_otpLastSent.erase(sent);
+    }
+}
+
+size_t utf8CharacterCount(const std::string& value) {
+    size_t count = 0;
+    for (size_t index = 0; index < value.size(); ++index) {
+        if ((static_cast<unsigned char>(value[index]) & 0xc0) != 0x80) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+bool detectAvatarExtension(
+    const std::string& content,
+    std::string& extension) {
+    const unsigned char* bytes =
+        reinterpret_cast<const unsigned char*>(content.data());
+    if (content.size() >= 3 &&
+        bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff) {
+        extension = ".jpg";
+        return true;
+    }
+
+    static const unsigned char pngSignature[] = {
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a
+    };
+    if (content.size() >= sizeof(pngSignature) &&
+        std::memcmp(bytes, pngSignature, sizeof(pngSignature)) == 0) {
+        extension = ".png";
+        return true;
+    }
+
+    if (content.size() >= 12 &&
+        std::memcmp(bytes, "RIFF", 4) == 0 &&
+        std::memcmp(bytes + 8, "WEBP", 4) == 0) {
+        extension = ".webp";
+        return true;
+    }
+    return false;
+}
+
+bool saveAvatarFile(
+    const std::string& content,
+    const std::string& extension,
+    std::string& filename) {
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        unsigned char random[16];
+        if (!g_crypto.randomBytes(random, sizeof(random))) {
+            return false;
+        }
+        filename = hexEncode(random, sizeof(random)) + extension;
+        const std::string path = joinPath(g_avatarDirectory, filename);
+        HANDLE file = CreateFileA(
+            path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL, NULL);
+        if (file == INVALID_HANDLE_VALUE) {
+            DWORD error = GetLastError();
+            if (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS) {
+                continue;
+            }
+            filename.clear();
+            return false;
+        }
+
+        DWORD written = 0;
+        BOOL writeSucceeded = WriteFile(
+            file, content.data(), static_cast<DWORD>(content.size()),
+            &written, NULL);
+        BOOL closeSucceeded = CloseHandle(file);
+        if (!writeSucceeded || !closeSucceeded ||
+            written != content.size()) {
+            DeleteFileA(path.c_str());
+            filename.clear();
+            return false;
+        }
+        return true;
+    }
+    filename.clear();
+    return false;
+}
+
+bool isGeneratedAvatarUrl(const std::string& avatarUrl) {
+    const std::string prefix = "/uploads/avatars/";
+    if (avatarUrl.compare(0, prefix.size(), prefix) != 0) {
+        return false;
+    }
+    const std::string filename = avatarUrl.substr(prefix.size());
+    std::string::size_type dot = filename.find('.');
+    if (dot != 32 || (filename.substr(dot) != ".jpg" &&
+                      filename.substr(dot) != ".png" &&
+                      filename.substr(dot) != ".webp")) {
+        return false;
+    }
+    for (size_t index = 0; index < dot; ++index) {
+        const char character = filename[index];
+        if (!((character >= '0' && character <= '9') ||
+              (character >= 'a' && character <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void removeAvatarFile(const std::string& avatarUrl) {
+    if (!isGeneratedAvatarUrl(avatarUrl)) {
+        return;
+    }
+    const std::string path = joinPath(
+        g_avatarDirectory, avatarUrl.substr(std::string(
+            "/uploads/avatars/").size()));
+    if (!DeleteFileA(path.c_str())) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+            std::cerr << "Tidak dapat menghapus foto profil lama: "
+                      << path << std::endl;
+        }
+    }
+}
+
+void updateSessionName(sqlite3_int64 userId, const std::string& name) {
+    std::lock_guard<std::mutex> lock(g_sessionsMutex);
+    for (std::map<std::string, Session>::iterator session = g_sessions.begin();
+         session != g_sessions.end();
+         ++session) {
+        if (session->second.userId == userId) {
+            session->second.name = name;
+        }
+    }
+}
+
 void registerRoutes(httplib::Server& server) {
     server.set_default_headers(httplib::Headers{
         {"Access-Control-Allow-Origin", "*"},
@@ -859,15 +1845,9 @@ void registerRoutes(httplib::Server& server) {
         {"Access-Control-Allow-Headers", "Content-Type, Authorization"},
         {"Access-Control-Max-Age", "600"}
     });
-    server.set_payload_max_length(1024 * 1024);
+    server.set_payload_max_length(
+        kMaxAvatarBytes + kAvatarMultipartOverhead);
     server.Options(R"(/.*)", [](const httplib::Request&, httplib::Response& response) {
-        response.set_header("Access-Control-Allow-Origin", "*");
-        response.set_header(
-            "Access-Control-Allow-Methods",
-            "GET, POST, PUT, DELETE, OPTIONS");
-        response.set_header(
-            "Access-Control-Allow-Headers",
-            "Content-Type, Authorization");
         response.status = 204;
     });
 
@@ -875,78 +1855,232 @@ void registerRoutes(httplib::Server& server) {
         sendJson(response, 200, json{{"status", "ok"}});
     });
 
-    server.Post("/api/register", [](const httplib::Request& request, httplib::Response& response) {
-        json body;
-        std::string name;
-        std::string email;
-        std::string password;
-        if (!parseJsonBody(request, response, body) ||
-            !stringField(body, "nama", name) ||
-            !stringField(body, "email", email) ||
-            !stringField(body, "password", password)) {
-            if (response.status == 200) {
-                sendError(response, 400, "Nama, email, dan password wajib diisi.");
+    server.Post("/api/register/request-otp",
+        [](const httplib::Request& request, httplib::Response& response) {
+            json body;
+            std::string name;
+            std::string email;
+            std::string password;
+            if (!parseJsonBody(request, response, body) ||
+                !stringField(body, "nama", name) ||
+                !stringField(body, "email", email) ||
+                !stringField(body, "password", password)) {
+                if (response.status == 200) {
+                    sendError(
+                        response, 400,
+                        "Nama, email, dan password wajib diisi.");
+                }
+                return;
             }
-            return;
-        }
 
-        name = trim(name);
-        email = normalizeEmail(email);
-        if (name.empty() || name.size() > 120 || !validEmail(email) ||
-            password.size() < 8 || password.size() > 4096) {
+            name = trim(name);
+            email = normalizeEmail(email);
+            if (name.empty() || name.size() > 120 || !validEmail(email) ||
+                password.size() < 8 || password.size() > 4096) {
+                sendError(
+                    response, 400,
+                    "Nama atau email tidak valid; password harus 8-4096 karakter.");
+                return;
+            }
+            const std::string limitKey =
+                rateLimitKey(request.remote_addr, email);
+            int waitSeconds = 0;
+            if (!reserveRateLimitAttempt(
+                    g_otpRateLimits, limitKey, kMaxOtpRequests, waitSeconds)) {
+                sendError(
+                    response, 429,
+                    "Terlalu banyak permintaan OTP. Coba lagi dalam " +
+                        waitDurationMessage(waitSeconds) + ".");
+                return;
+            }
+
+            {
+                std::lock_guard<std::mutex> lock(g_databaseMutex);
+                Statement existing = prepareStatement(
+                    g_database,
+                    "SELECT 1 FROM users WHERE email = ? LIMIT 1");
+                if (!existing || !bindText(existing.get(), 1, email)) {
+                    sendError(response, 500, "Tidak dapat memeriksa email.");
+                    return;
+                }
+                int step = sqlite3_step(existing.get());
+                if (step == SQLITE_ROW) {
+                    sendError(response, 409, "Alamat email sudah terdaftar.");
+                    return;
+                }
+                if (step != SQLITE_DONE) {
+                    std::cerr << "OTP email lookup failed: "
+                              << sqlite3_errmsg(g_database) << std::endl;
+                    sendError(response, 500, "Tidak dapat memeriksa email.");
+                    return;
+                }
+            }
+
+            if (!brevoConfigurationReady()) {
+                sendError(
+                    response, 503,
+                    "Konfigurasi Brevo API belum diisi di backend/main.cpp.");
+                return;
+            }
+
+            std::chrono::steady_clock::time_point requestedAt;
+            if (!reserveOtpRequest(email, response, requestedAt)) {
+                return;
+            }
+            std::string passwordHash;
+            if (!hashPassword(password, passwordHash)) {
+                releaseOtpRequest(email, requestedAt);
+                sendError(response, 500, "Layanan hash password tidak tersedia.");
+                return;
+            }
+            std::string otpCode;
+            if (!createOtpCode(otpCode)) {
+                releaseOtpRequest(email, requestedAt);
+                sendError(response, 500, "Tidak dapat membuat kode OTP.");
+                return;
+            }
+
+            std::string deliveryError;
+            if (!sendOtpEmail(name, email, otpCode, deliveryError)) {
+                releaseOtpRequest(email, requestedAt);
+                std::cerr << "OTP email delivery failed: "
+                          << deliveryError << std::endl;
+                sendError(
+                    response, 502,
+                    "Kode OTP gagal dikirim. Periksa konfigurasi email lalu coba lagi.");
+                return;
+            }
+
+            PendingOtp pending = {
+                name,
+                email,
+                passwordHash,
+                otpCode,
+                0,
+                std::chrono::steady_clock::now() +
+                    std::chrono::minutes(5)
+            };
+            {
+                std::lock_guard<std::mutex> lock(g_pendingOtpsMutex);
+                g_pendingOtps[email] = pending;
+            }
+            sendJson(response, 200, json{
+                {"message", "Kode OTP telah dikirim ke alamat email Anda."}
+            });
+        });
+
+    server.Post("/api/register/verify-otp",
+        [](const httplib::Request& request, httplib::Response& response) {
+            json body;
+            std::string email;
+            std::string otpCode;
+            if (!parseJsonBody(request, response, body) ||
+                !stringField(body, "email", email) ||
+                !stringField(body, "otp", otpCode)) {
+                if (response.status == 200) {
+                    sendError(response, 400, "Email dan kode OTP wajib diisi.");
+                }
+                return;
+            }
+
+            email = normalizeEmail(email);
+            if (!validEmail(email) || otpCode.size() != 6 ||
+                !std::all_of(
+                    otpCode.begin(), otpCode.end(),
+                    [](unsigned char digit) {
+                        return std::isdigit(digit) != 0;
+                    })) {
+                sendError(response, 400, "Email atau kode OTP tidak valid.");
+                return;
+            }
+
+            std::unique_lock<std::mutex> pendingLock(g_pendingOtpsMutex);
+            std::map<std::string, PendingOtp>::iterator pending =
+                g_pendingOtps.find(email);
+            if (pending == g_pendingOtps.end()) {
+                sendError(
+                    response, 401,
+                    "Kode OTP tidak ditemukan. Minta kode baru.");
+                return;
+            }
+            if (pending->second.expiresAt <=
+                std::chrono::steady_clock::now()) {
+                g_pendingOtps.erase(pending);
+                sendError(
+                    response, 410,
+                    "Kode OTP kedaluwarsa. Minta kode baru.");
+                return;
+            }
+            if (pending->second.otpCode != otpCode) {
+                ++pending->second.failedAttempts;
+                if (pending->second.failedAttempts >= 5) {
+                    g_pendingOtps.erase(pending);
+                    sendError(
+                        response, 429,
+                        "Terlalu banyak percobaan. Tunggu 60 detik sebelum meminta kode baru.");
+                    return;
+                }
+                sendError(response, 401, "Kode OTP salah.");
+                return;
+            }
+
+            PendingOtp verified = pending->second;
+            User user;
+            {
+                std::lock_guard<std::mutex> lock(g_databaseMutex);
+                Statement insert = prepareStatement(
+                    g_database,
+                    "INSERT INTO users "
+                    "(nama, email, password, role, last_login_at) "
+                    "VALUES (?, ?, ?, 'user', datetime('now', 'localtime'))");
+                if (!insert ||
+                    !bindText(insert.get(), 1, verified.name) ||
+                    !bindText(insert.get(), 2, verified.email) ||
+                    !bindText(insert.get(), 3, verified.passwordHash)) {
+                    sendError(
+                        response, 500,
+                        "Tidak dapat menyiapkan pendaftaran.");
+                    return;
+                }
+
+                int step = sqlite3_step(insert.get());
+                if ((step & 0xff) == SQLITE_CONSTRAINT) {
+                    g_pendingOtps.erase(pending);
+                    sendError(
+                        response, 409,
+                        "Alamat email sudah terdaftar. Silakan masuk.");
+                    return;
+                }
+                if (step != SQLITE_DONE) {
+                    std::cerr << "Verified registration insert failed: "
+                              << sqlite3_errmsg(g_database) << std::endl;
+                    sendError(response, 500, "Pendaftaran gagal disimpan.");
+                    return;
+                }
+                user.id = sqlite3_last_insert_rowid(g_database);
+                user.name = verified.name;
+                user.email = verified.email;
+                user.passwordHash = verified.passwordHash;
+                user.role = "user";
+            }
+
+            g_pendingOtps.erase(pending);
+            pendingLock.unlock();
+            std::string token;
+            if (!createSession(user, token)) {
+                sendError(response, 500, "Tidak dapat membuat sesi login.");
+                return;
+            }
+            response.set_header("Location", "/api/me");
+            sendJson(response, 201, sessionResponse(user, token));
+        });
+
+    server.Post("/api/register",
+        [](const httplib::Request&, httplib::Response& response) {
             sendError(
-                response, 400,
-                "Nama atau email tidak valid; password harus 8-4096 karakter.");
-            return;
-        }
-
-        std::string passwordHash;
-        if (!hashPassword(password, passwordHash)) {
-            sendError(response, 500, "Layanan hash password tidak tersedia.");
-            return;
-        }
-
-        User user;
-        {
-            std::lock_guard<std::mutex> lock(g_databaseMutex);
-            Statement insert = prepareStatement(
-                g_database,
-                "INSERT INTO users (nama, email, password, role) "
-                "VALUES (?, ?, ?, 'user')");
-            if (!insert ||
-                !bindText(insert.get(), 1, name) ||
-                !bindText(insert.get(), 2, email) ||
-                !bindText(insert.get(), 3, passwordHash)) {
-                sendError(response, 500, "Tidak dapat menyiapkan pendaftaran.");
-                return;
-            }
-
-            int step = sqlite3_step(insert.get());
-            if (step == SQLITE_CONSTRAINT ||
-                step == SQLITE_CONSTRAINT_UNIQUE) {
-                sendError(response, 409, "Alamat email sudah terdaftar.");
-                return;
-            }
-            if (step != SQLITE_DONE) {
-                std::cerr << "Registration insert failed: "
-                          << sqlite3_errmsg(g_database) << std::endl;
-                sendError(response, 500, "Pendaftaran gagal disimpan.");
-                return;
-            }
-            user.id = sqlite3_last_insert_rowid(g_database);
-            user.name = name;
-            user.email = email;
-            user.role = "user";
-        }
-
-        std::string token;
-        if (!createSession(user, token)) {
-            sendError(response, 500, "Tidak dapat membuat sesi login.");
-            return;
-        }
-        response.set_header("Location", "/api/me");
-        sendJson(response, 201, sessionResponse(user, token));
-    });
+                response, 410,
+                "Pendaftaran memerlukan verifikasi email. Gunakan endpoint OTP.");
+        });
 
     server.Post("/api/login", [](const httplib::Request& request, httplib::Response& response) {
         handleLogin(request, response, false);
@@ -970,6 +2104,233 @@ void registerRoutes(httplib::Server& server) {
             }}
         });
     });
+
+    server.Post(
+        "/api/profile/avatar",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session)) {
+                return;
+            }
+            if (session.role != "user" && session.role != "admin") {
+                sendError(
+                    response, 403,
+                    "Hanya akun user atau administrator yang dapat mengubah foto profil.");
+                return;
+            }
+
+            if (request.body.size() >
+                kMaxAvatarBytes + kAvatarMultipartOverhead) {
+                sendError(response, 413, "Ukuran foto maksimal 2 MB.");
+                return;
+            }
+            std::vector<httplib::MultipartFormData> files =
+                request.get_file_values("avatar");
+            if (files.size() != 1) {
+                sendError(
+                    response, 400,
+                    "Pilih satu file foto profil untuk diunggah.");
+                return;
+            }
+
+            const std::string& content = files[0].content;
+            if (content.size() > kMaxAvatarBytes) {
+                sendError(response, 413, "Ukuran foto maksimal 2 MB.");
+                return;
+            }
+            std::string extension;
+            if (!detectAvatarExtension(content, extension)) {
+                sendError(
+                    response, 415,
+                    "Format foto harus JPEG, PNG, atau WEBP yang valid.");
+                return;
+            }
+
+            std::string previousAvatarUrl;
+            std::string filename;
+            std::string newAvatarUrl;
+            {
+                std::lock_guard<std::mutex> lock(g_databaseMutex);
+                Statement current = prepareStatement(
+                    g_database,
+                    "SELECT avatar_url FROM users WHERE id = ? LIMIT 1");
+                if (!current ||
+                    sqlite3_bind_int64(
+                        current.get(), 1, session.userId) != SQLITE_OK) {
+                    sendError(
+                        response, 500,
+                        "Tidak dapat memeriksa foto profil saat ini.");
+                    return;
+                }
+                int step = sqlite3_step(current.get());
+                if (step != SQLITE_ROW) {
+                    sendError(response, 404, "Akun pengguna tidak ditemukan.");
+                    return;
+                }
+                previousAvatarUrl = columnText(current.get(), 0);
+                current.reset();
+
+                if (!saveAvatarFile(content, extension, filename)) {
+                    std::cerr << "Gagal menyimpan file foto profil."
+                              << std::endl;
+                    sendError(response, 500, "Foto profil gagal disimpan.");
+                    return;
+                }
+                newAvatarUrl = "/uploads/avatars/" + filename;
+
+                Statement update = prepareStatement(
+                    g_database,
+                    "UPDATE users SET avatar_url = ? WHERE id = ?");
+                if (!update ||
+                    !bindText(update.get(), 1, newAvatarUrl) ||
+                    sqlite3_bind_int64(
+                        update.get(), 2, session.userId) != SQLITE_OK ||
+                    sqlite3_step(update.get()) != SQLITE_DONE ||
+                    sqlite3_changes(g_database) != 1) {
+                    DeleteFileA(joinPath(
+                        g_avatarDirectory, filename).c_str());
+                    sendError(response, 500, "Foto profil gagal diperbarui.");
+                    return;
+                }
+            }
+
+            if (previousAvatarUrl != newAvatarUrl) {
+                removeAvatarFile(previousAvatarUrl);
+            }
+            sendJson(response, 200, json{
+                {"message", "Foto profil berhasil diperbarui."},
+                {"avatar_url", newAvatarUrl}
+            });
+        });
+
+    server.Put(
+        "/api/profile/name",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session, "user")) {
+                return;
+            }
+
+            json body;
+            std::string name;
+            if (!parseJsonBody(request, response, body) ||
+                !stringField(body, "nama", name)) {
+                if (response.status == 200) {
+                    sendError(response, 400, "Nama pengguna wajib diisi.");
+                }
+                return;
+            }
+            name = trim(name);
+            const size_t nameLength = utf8CharacterCount(name);
+            if (nameLength < 2 || nameLength > 120) {
+                sendError(
+                    response, 400,
+                    "Nama pengguna harus terdiri dari 2 sampai 120 karakter.");
+                return;
+            }
+
+            std::string lastNameChangeAt;
+            {
+                std::lock_guard<std::mutex> lock(g_databaseMutex);
+                Statement cooldown = prepareStatement(
+                    g_database,
+                    "SELECT last_name_change_at, "
+                    "CAST(strftime('%s', 'now', 'localtime') - "
+                    "strftime('%s', last_name_change_at) AS INTEGER) "
+                    "FROM users WHERE id = ? LIMIT 1");
+                if (!cooldown ||
+                    sqlite3_bind_int64(
+                        cooldown.get(), 1, session.userId) != SQLITE_OK) {
+                    sendError(
+                        response, 500,
+                        "Tidak dapat memeriksa batas perubahan nama.");
+                    return;
+                }
+                int step = sqlite3_step(cooldown.get());
+                if (step == SQLITE_DONE) {
+                    sendError(response, 404, "Akun pengguna tidak ditemukan.");
+                    return;
+                }
+                if (step != SQLITE_ROW) {
+                    std::cerr << "Name cooldown query failed: "
+                              << sqlite3_errmsg(g_database) << std::endl;
+                    sendError(
+                        response, 500,
+                        "Tidak dapat memeriksa batas perubahan nama.");
+                    return;
+                }
+
+                const std::string previousChange =
+                    columnText(cooldown.get(), 0);
+                if (!previousChange.empty()) {
+                    if (sqlite3_column_type(cooldown.get(), 1) == SQLITE_NULL) {
+                        std::cerr << "Invalid last_name_change_at for user "
+                                  << session.userId << std::endl;
+                        sendError(
+                            response, 500,
+                            "Data batas perubahan nama tidak valid.");
+                        return;
+                    }
+                    const sqlite3_int64 elapsed =
+                        sqlite3_column_int64(cooldown.get(), 1);
+                    if (elapsed < kNameChangeCooldownSeconds) {
+                        const long long remainingMinutes =
+                            (kNameChangeCooldownSeconds - elapsed + 59) / 60;
+                        const long long days = remainingMinutes / (24 * 60);
+                        const long long hours =
+                            (remainingMinutes % (24 * 60)) / 60;
+                        const long long minutes = remainingMinutes % 60;
+                        sendError(
+                            response, 429,
+                            "Nama hanya dapat diubah setiap 7 hari sekali. "
+                            "Sisa waktu tunggu: " +
+                                std::to_string(days) + " hari " +
+                                std::to_string(hours) + " jam " +
+                                std::to_string(minutes) + " menit.");
+                        return;
+                    }
+                }
+                cooldown.reset();
+
+                Statement update = prepareStatement(
+                    g_database,
+                    "UPDATE users SET nama = ?, "
+                    "last_name_change_at = datetime('now', 'localtime') "
+                    "WHERE id = ?");
+                if (!update ||
+                    !bindText(update.get(), 1, name) ||
+                    sqlite3_bind_int64(
+                        update.get(), 2, session.userId) != SQLITE_OK ||
+                    sqlite3_step(update.get()) != SQLITE_DONE ||
+                    sqlite3_changes(g_database) != 1) {
+                    sendError(response, 500, "Nama pengguna gagal diperbarui.");
+                    return;
+                }
+
+                Statement changedAt = prepareStatement(
+                    g_database,
+                    "SELECT last_name_change_at FROM users WHERE id = ?");
+                if (!changedAt ||
+                    sqlite3_bind_int64(
+                        changedAt.get(), 1, session.userId) != SQLITE_OK ||
+                    sqlite3_step(changedAt.get()) != SQLITE_ROW) {
+                    sendError(
+                        response, 500,
+                        "Nama berubah, tetapi waktu perubahan gagal dibaca.");
+                    return;
+                }
+                lastNameChangeAt = columnText(changedAt.get(), 0);
+            }
+
+            updateSessionName(session.userId, name);
+            sendJson(response, 200, json{
+                {"message", "Nama pengguna berhasil diperbarui."},
+                {"user", {
+                    {"nama", name},
+                    {"last_name_change_at", lastNameChangeAt}
+                }}
+            });
+        });
 
     server.Post("/api/logout", [](const httplib::Request& request, httplib::Response& response) {
         std::string token = bearerToken(request);
@@ -1119,7 +2480,8 @@ void registerRoutes(httplib::Server& server) {
             Statement update = prepareStatement(
                 g_database,
                 "UPDATE activities SET title = ?, description = ?, "
-                "activity_date = ?, start_time = ?, end_time = ?, status = ? "
+                "activity_date = ?, start_time = ?, end_time = ?, status = ?, "
+                "reminder_sent = 0 "
                 "WHERE id = ? AND user_id = ?");
             if (!update ||
                 !bindText(update.get(), 1, activity.title) ||
@@ -1168,6 +2530,197 @@ void registerRoutes(httplib::Server& server) {
             sendJson(response, 200, json{{"message", "Aktivitas dihapus."}});
         });
 
+    server.Get("/api/tasks",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session, "user")) {
+                return;
+            }
+
+            json tasks = json::array();
+            std::lock_guard<std::mutex> lock(g_databaseMutex);
+            Statement query = prepareStatement(
+                g_database,
+                "SELECT id, user_id, title, description, priority, deadline, "
+                "status, created_at FROM tasks WHERE user_id = ? "
+                "ORDER BY deadline ASC, id ASC");
+            if (!query ||
+                sqlite3_bind_int64(query.get(), 1, session.userId) != SQLITE_OK) {
+                sendError(response, 500, "Tidak dapat memuat tugas.");
+                return;
+            }
+            int step = SQLITE_OK;
+            while ((step = sqlite3_step(query.get())) == SQLITE_ROW) {
+                tasks.push_back(taskFromRow(query.get()));
+            }
+            if (step != SQLITE_DONE) {
+                std::cerr << "Task query failed: "
+                          << sqlite3_errmsg(g_database) << std::endl;
+                sendError(response, 500, "Tidak dapat memuat tugas.");
+                return;
+            }
+            sendJson(response, 200, json{{"tasks", tasks}});
+        });
+
+    server.Post("/api/tasks",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session, "user")) {
+                return;
+            }
+            json body;
+            TaskInput task;
+            if (!parseJsonBody(request, response, body) ||
+                !readTaskInput(body, response, task)) {
+                return;
+            }
+
+            sqlite3_int64 id = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_databaseMutex);
+                Statement insert = prepareStatement(
+                    g_database,
+                    "INSERT INTO tasks "
+                    "(user_id, title, description, priority, deadline, status) "
+                    "VALUES (?, ?, ?, ?, ?, ?)");
+                if (!insert ||
+                    sqlite3_bind_int64(insert.get(), 1, session.userId) != SQLITE_OK ||
+                    !bindText(insert.get(), 2, task.title) ||
+                    !bindText(insert.get(), 3, task.description) ||
+                    !bindText(insert.get(), 4, task.priority) ||
+                    !bindText(insert.get(), 5, task.deadline) ||
+                    sqlite3_bind_int(insert.get(), 6, task.status) != SQLITE_OK ||
+                    sqlite3_step(insert.get()) != SQLITE_DONE) {
+                    std::cerr << "Task insert failed: "
+                              << sqlite3_errmsg(g_database) << std::endl;
+                    sendError(response, 500, "Tugas gagal disimpan.");
+                    return;
+                }
+                id = sqlite3_last_insert_rowid(g_database);
+            }
+
+            sendJson(response, 201, json{{"task", {
+                {"id", id},
+                {"user_id", session.userId},
+                {"title", task.title},
+                {"description", task.description},
+                {"priority", task.priority},
+                {"deadline", task.deadline},
+                {"status", task.status}
+            }}});
+        });
+
+    server.Put(R"(/api/tasks/([0-9]+))",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session, "user")) {
+                return;
+            }
+            sqlite3_int64 id = std::strtoll(
+                request.matches[1].str().c_str(), NULL, 10);
+            if (id <= 0) {
+                sendError(response, 400, "ID tugas tidak valid.");
+                return;
+            }
+            json body;
+            TaskInput task;
+            if (!parseJsonBody(request, response, body) ||
+                !readTaskInput(body, response, task)) {
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(g_databaseMutex);
+            Statement update = prepareStatement(
+                g_database,
+                "UPDATE tasks SET title = ?, description = ?, priority = ?, "
+                "deadline = ?, status = ?, reminder_sent = 0 "
+                "WHERE id = ? AND user_id = ?");
+            if (!update ||
+                !bindText(update.get(), 1, task.title) ||
+                !bindText(update.get(), 2, task.description) ||
+                !bindText(update.get(), 3, task.priority) ||
+                !bindText(update.get(), 4, task.deadline) ||
+                sqlite3_bind_int(update.get(), 5, task.status) != SQLITE_OK ||
+                sqlite3_bind_int64(update.get(), 6, id) != SQLITE_OK ||
+                sqlite3_bind_int64(update.get(), 7, session.userId) != SQLITE_OK ||
+                sqlite3_step(update.get()) != SQLITE_DONE) {
+                sendError(response, 500, "Tugas gagal diperbarui.");
+                return;
+            }
+            if (sqlite3_changes(g_database) == 0) {
+                sendError(response, 404, "Tugas tidak ditemukan.");
+                return;
+            }
+            sendJson(response, 200, json{{"message", "Tugas diperbarui."}});
+        });
+
+    server.Delete(R"(/api/tasks/([0-9]+))",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session, "user")) {
+                return;
+            }
+            sqlite3_int64 id = std::strtoll(
+                request.matches[1].str().c_str(), NULL, 10);
+            if (id <= 0) {
+                sendError(response, 400, "ID tugas tidak valid.");
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(g_databaseMutex);
+            Statement remove = prepareStatement(
+                g_database,
+                "DELETE FROM tasks WHERE id = ? AND user_id = ?");
+            if (!remove ||
+                sqlite3_bind_int64(remove.get(), 1, id) != SQLITE_OK ||
+                sqlite3_bind_int64(remove.get(), 2, session.userId) != SQLITE_OK ||
+                sqlite3_step(remove.get()) != SQLITE_DONE) {
+                sendError(response, 500, "Tugas gagal dihapus.");
+                return;
+            }
+            if (sqlite3_changes(g_database) == 0) {
+                sendError(response, 404, "Tugas tidak ditemukan.");
+                return;
+            }
+            sendJson(response, 200, json{{"message", "Tugas dihapus."}});
+        });
+
+    server.Get("/api/admin/backup",
+        [](const httplib::Request& request, httplib::Response& response) {
+            Session session;
+            if (!requireSession(request, response, session, "admin")) {
+                return;
+            }
+
+            std::lock_guard<std::mutex> lock(g_databaseMutex);
+            char* error = NULL;
+            int checkpoint = sqlite3_exec(
+                g_database, "PRAGMA wal_checkpoint(TRUNCATE);",
+                NULL, NULL, &error);
+            if (checkpoint != SQLITE_OK) {
+                std::cerr << "SQLite WAL checkpoint failed: "
+                          << (error == NULL
+                                  ? sqlite3_errmsg(g_database)
+                                  : error)
+                          << std::endl;
+                sqlite3_free(error);
+                sendError(response, 500, "Tidak dapat menyiapkan backup database.");
+                return;
+            }
+            sqlite3_free(error);
+
+            std::string backup;
+            if (!readFile(g_databasePath, backup)) {
+                sendError(response, 500, "Tidak dapat membaca file database.");
+                return;
+            }
+            response.set_header(
+                "Content-Disposition",
+                "attachment; filename=\"dayflow-backup.db\"");
+            response.set_content(
+                backup, "application/octet-stream");
+        });
+
     server.Get("/api/admin/stats",
         [](const httplib::Request& request, httplib::Response& response) {
             Session session;
@@ -1180,7 +2733,8 @@ void registerRoutes(httplib::Server& server) {
                 g_database,
                 "SELECT COUNT(*), "
                 "COALESCE(SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END), 0), "
-                "(SELECT COUNT(*) FROM activities) FROM users");
+                "(SELECT COUNT(*) FROM activities) + "
+                "(SELECT COUNT(*) FROM tasks) FROM users");
             if (!query || sqlite3_step(query.get()) != SQLITE_ROW) {
                 sendError(response, 500, "Tidak dapat memuat statistik.");
                 return;
@@ -1203,7 +2757,9 @@ void registerRoutes(httplib::Server& server) {
             std::lock_guard<std::mutex> lock(g_databaseMutex);
             Statement query = prepareStatement(
                 g_database,
-                "SELECT id, nama, email, role, created_at FROM users "
+                "SELECT id, nama, email, role, created_at, last_login_at, "
+                "avatar_url "
+                "FROM users "
                 "ORDER BY id ASC");
             if (!query) {
                 sendError(response, 500, "Tidak dapat memuat pengguna.");
@@ -1216,7 +2772,9 @@ void registerRoutes(httplib::Server& server) {
                     {"nama", columnText(query.get(), 1)},
                     {"email", columnText(query.get(), 2)},
                     {"role", columnText(query.get(), 3)},
-                    {"created_at", columnText(query.get(), 4)}
+                    {"created_at", columnText(query.get(), 4)},
+                    {"last_login_at", columnText(query.get(), 5)},
+                    {"avatar_url", columnText(query.get(), 6)}
                 });
             }
             if (step != SQLITE_DONE) {
@@ -1238,10 +2796,15 @@ void registerRoutes(httplib::Server& server) {
             Statement query = prepareStatement(
                 g_database,
                 "SELECT a.id, a.user_id, a.title, a.description, "
-                "a.activity_date, a.start_time, a.end_time, a.status, "
-                "a.created_at, u.nama, u.email FROM activities a "
-                "JOIN users u ON u.id = a.user_id "
-                "ORDER BY a.created_at DESC, a.id DESC");
+                "a.activity_date, a.start_time, a.end_time, NULL, NULL, "
+                "a.status, a.created_at, u.nama, u.email, 'Daily Activity' "
+                "FROM activities a JOIN users u ON u.id = a.user_id "
+                "UNION ALL "
+                "SELECT t.id, t.user_id, t.title, t.description, "
+                "NULL, NULL, NULL, t.deadline, t.priority, t.status, "
+                "t.created_at, u.nama, u.email, 'Task Management' "
+                "FROM tasks t JOIN users u ON u.id = t.user_id "
+                "ORDER BY 11 DESC, 1 DESC");
             if (!query) {
                 sendError(response, 500, "Tidak dapat memuat log aktivitas.");
                 return;
@@ -1256,10 +2819,13 @@ void registerRoutes(httplib::Server& server) {
                     {"date", columnText(query.get(), 4)},
                     {"start", columnText(query.get(), 5)},
                     {"end", columnText(query.get(), 6)},
-                    {"status", sqlite3_column_int(query.get(), 7)},
-                    {"created_at", columnText(query.get(), 8)},
-                    {"nama", columnText(query.get(), 9)},
-                    {"email", columnText(query.get(), 10)}
+                    {"deadline", columnText(query.get(), 7)},
+                    {"priority", columnText(query.get(), 8)},
+                    {"status", sqlite3_column_int(query.get(), 9)},
+                    {"created_at", columnText(query.get(), 10)},
+                    {"nama", columnText(query.get(), 11)},
+                    {"email", columnText(query.get(), 12)},
+                    {"type", columnText(query.get(), 13)}
                 });
             }
             if (step != SQLITE_DONE) {
@@ -1411,8 +2977,63 @@ int main() {
 
     httplib::Server server;
     registerRoutes(server);
+    if (!server.set_mount_point(
+            "/uploads/avatars", g_avatarDirectory,
+            httplib::Headers{{
+                "Cache-Control",
+                "public, max-age=31536000, immutable"
+            }})) {
+        std::cerr << "Tidak dapat menyajikan foto profil dari: "
+                  << g_avatarDirectory << std::endl;
+        sqlite3_close(g_database);
+        g_database = NULL;
+        return 1;
+    }
+    const std::string frontendDirectory = joinPath(root, "frontend");
+    if (!server.set_mount_point("/", frontendDirectory)) {
+        std::cerr << "Tidak dapat menyajikan frontend dari: "
+                  << frontendDirectory << std::endl;
+        sqlite3_close(g_database);
+        g_database = NULL;
+        return 1;
+    }
+    server.Get("/", [](const httplib::Request&, httplib::Response& response) {
+        response.set_redirect("/auth.html");
+    });
+    server.set_pre_routing_handler(
+        [](const httplib::Request& request, httplib::Response& response) {
+            if (request.path == "/" &&
+                (request.method == "GET" || request.method == "HEAD")) {
+                response.set_redirect("/auth.html");
+                return httplib::Server::HandlerResponse::Handled;
+            }
+            return httplib::Server::HandlerResponse::Unhandled;
+        });
+
+    startReminderWorker();
+    {
+        std::lock_guard<std::mutex> lock(g_activeServerMutex);
+        g_activeServer = &server;
+    }
+    BOOL consoleHandlerRegistered =
+        SetConsoleCtrlHandler(handleServerConsoleControl, TRUE);
+    if (!consoleHandlerRegistered) {
+        std::cerr << "Tidak dapat mendaftarkan handler penghentian server."
+                  << std::endl;
+    }
+
     std::cout << "DayFlow API berjalan di http://0.0.0.0:8080" << std::endl;
-    if (!server.listen("0.0.0.0", 8080)) {
+    bool listening = server.listen("0.0.0.0", 8080);
+    if (consoleHandlerRegistered) {
+        SetConsoleCtrlHandler(handleServerConsoleControl, FALSE);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_activeServerMutex);
+        g_activeServer = NULL;
+    }
+    stopReminderWorker();
+
+    if (!listening) {
         std::cerr << "Gagal menjalankan server di port 8080." << std::endl;
         sqlite3_close(g_database);
         g_database = NULL;

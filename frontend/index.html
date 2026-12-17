@@ -29,7 +29,7 @@
             </nav>
 
             <div class="sidebar-footer">
-                <a href="#" class="nav-link" data-page="profile">Profile</a>
+                <a href="#" class="nav-link" data-page="profile">Profil</a>
                 <a href="auth.html" id="logout-btn">Logout</a>
             </div>
         </div>
@@ -52,8 +52,9 @@
                         <span>Mode Gelap</span>
                         <span class="theme-switch" aria-hidden="true"><span></span></span>
                     </button>
-                    <div class="user-info">
-                        <div class="avatar">U</div>
+                    <div class="user-info user-profile-badge"
+                        role="group" aria-label="Akun aktif">
+                        <span class="avatar" id="user-avatar" aria-hidden="true">U</span>
                         <span id="user-name">User DayFlow</span>
                     </div>
                 </div>
@@ -62,6 +63,21 @@
             <section class="welcome">
                 <h1>Selamat Datang di DayFlow!</h1>
                 <p>Atur aktivitas dan selesaikan tugasmu setiap hari.</p>
+            </section>
+
+            <section class="content-card quick-add-card">
+                <h3>Smart Input</h3>
+                <form id="quick-add-form">
+                    <label class="form-group" for="quick-add-input">
+                        Input cepat
+                        <input type="text" id="quick-add-input"
+                            placeholder="Contoh: Rapat hari ini 19:00-21:00"
+                            autocomplete="off">
+                    </label>
+                    <button type="submit" class="primary-btn">Isi Otomatis</button>
+                </form>
+                <p id="quick-add-message" class="empty-message" role="status"
+                    aria-live="polite"></p>
             </section>
 
             <section class="summary-container">
@@ -110,6 +126,25 @@
                     <h3>Tugas Mendatang</h3>
                     <div id="upcoming-tasks">
                         <p class="empty-message">Belum ada tugas.</p>
+                    </div>
+                </div>
+                <div class="content-card productivity-card">
+                    <div class="productivity-heading">
+                        <div>
+                            <h3>Produktivitas 7 Hari</h3>
+                            <p>Penyelesaian tugas</p>
+                        </div>
+                        <strong id="completion-rate">0%</strong>
+                    </div>
+                    <svg id="productivity-chart" viewBox="0 0 700 230"
+                        role="img"
+                        aria-label="Grafik aktivitas dan tugas selesai atau tertunda selama tujuh hari">
+                    </svg>
+                    <div class="productivity-legend" aria-hidden="true">
+                        <span><i class="legend-activity-done"></i>Aktivitas selesai</span>
+                        <span><i class="legend-activity-pending"></i>Aktivitas tertunda</span>
+                        <span><i class="legend-task-done"></i>Tugas selesai</span>
+                        <span><i class="legend-task-pending"></i>Tugas tertunda</span>
                     </div>
                 </div>
             </section>
@@ -167,6 +202,25 @@
 
             <div class="content-card list-card">
                 <h3>Daftar Aktivitas</h3>
+                <div class="filter-toolbar">
+                    <label class="form-group" for="activity-search">
+                        Cari aktivitas
+                        <input type="search" id="activity-search"
+                            placeholder="Cari nama atau deskripsi">
+                    </label>
+                    <label class="form-group" for="activity-status-filter">
+                        Status
+                        <select id="activity-status-filter">
+                            <option value="all">Semua</option>
+                            <option value="0">Belum Selesai</option>
+                            <option value="1">Selesai</option>
+                        </select>
+                    </label>
+                    <label class="form-group" for="activity-date-filter">
+                        Tanggal
+                        <input type="date" id="activity-date-filter">
+                    </label>
+                </div>
                 <div id="activity-list">
                     <p class="empty-message">Belum ada aktivitas.</p>
                 </div>
@@ -222,6 +276,34 @@
 
             <div class="content-card list-card">
                 <h3>Daftar Tugas</h3>
+                <div class="filter-toolbar">
+                    <label class="form-group" for="task-search">
+                        Cari tugas
+                        <input type="search" id="task-search"
+                            placeholder="Cari nama atau deskripsi">
+                    </label>
+                    <label class="form-group" for="task-status-filter">
+                        Status
+                        <select id="task-status-filter">
+                            <option value="all">Semua</option>
+                            <option value="0">Belum Selesai</option>
+                            <option value="1">Selesai</option>
+                        </select>
+                    </label>
+                    <label class="form-group" for="task-priority-filter">
+                        Prioritas
+                        <select id="task-priority-filter">
+                            <option value="all">Semua</option>
+                            <option value="Tinggi">Tinggi</option>
+                            <option value="Sedang">Sedang</option>
+                            <option value="Rendah">Rendah</option>
+                        </select>
+                    </label>
+                    <label class="form-group" for="task-date-filter">
+                        Tanggal
+                        <input type="date" id="task-date-filter">
+                    </label>
+                </div>
                 <div id="task-list">
                     <p class="empty-message">Belum ada tugas.</p>
                 </div>
@@ -249,29 +331,82 @@
         <section class="page" id="profile">
             <header class="topbar">
                 <div>
-                    <h2>Profile</h2>
-                    <p>Informasi akun pengguna.</p>
+                    <h2>Profil</h2>
+                    <p>Kelola informasi dan foto profil akunmu.</p>
                 </div>
             </header>
 
-            <div class="content-card">
-                <h3>Profil Pengguna</h3>
-                <dl class="profile-details">
-                    <div class="profile-detail">
-                        <dt>Nama</dt>
-                        <dd id="profile-name">User DayFlow</dd>
+            <div class="profile-page-grid">
+                <section class="content-card profile-settings-card">
+                    <h3>Ganti Foto Profil</h3>
+                    <div class="profile-settings-preview">
+                        <div class="profile-avatar-preview"
+                            id="profile-avatar-preview"
+                            aria-label="Pratinjau foto profil">U</div>
+                        <p id="profile-preview-name">Pengguna DayFlow</p>
                     </div>
-                    <div class="profile-detail">
-                        <dt>Email</dt>
-                        <dd id="profile-email">user@example.com</dd>
-                    </div>
-                </dl>
+
+                    <p class="profile-settings-hint">
+                        Foto dipotong persegi dan dikompres otomatis sebelum diunggah.
+                    </p>
+                    <form id="profile-avatar-form" class="profile-settings-form">
+                        <label class="profile-file-field" for="profile-avatar-file">
+                            Pilih foto JPEG, PNG, atau WEBP
+                            <input type="file" id="profile-avatar-file"
+                                accept="image/jpeg,image/png,image/webp" required>
+                        </label>
+                        <p class="profile-settings-hint">
+                            Ukuran file maksimal 2 MB.
+                        </p>
+                        <button type="submit" class="primary-btn">
+                            Unggah Foto Profil
+                        </button>
+                        <p class="profile-settings-status" id="profile-avatar-status"
+                            role="status" aria-live="polite"></p>
+                    </form>
+                </section>
+
+                <section class="content-card profile-settings-card">
+                    <h3>Ubah Nama Pengguna</h3>
+                    <p class="profile-settings-hint">
+                        Nama hanya dapat diubah satu kali setiap 7 hari. Jika
+                        masih dalam masa jeda, sisa waktunya akan ditampilkan
+                        setelah permintaan disimpan.
+                    </p>
+                    <form id="profile-name-form" class="profile-settings-form">
+                        <label class="profile-name-field" for="profile-name-input">
+                            Nama pengguna
+                            <input type="text" id="profile-name-input" minlength="2"
+                                maxlength="120" autocomplete="name" required>
+                        </label>
+                        <button type="submit" class="primary-btn">Simpan Nama</button>
+                        <p class="profile-settings-status" id="profile-name-status"
+                            role="status" aria-live="polite"></p>
+                    </form>
+                </section>
+
+                <section class="content-card profile-settings-card profile-account-card">
+                    <h3>Informasi Akun</h3>
+                    <dl class="profile-details">
+                        <div class="profile-detail">
+                            <dt>Nama</dt>
+                            <dd id="profile-name">User DayFlow</dd>
+                        </div>
+                        <div class="profile-detail">
+                            <dt>Email</dt>
+                            <dd id="profile-email" title="user@example.com">
+                                user@example.com
+                            </dd>
+                        </div>
+                    </dl>
+                </section>
             </div>
         </section>
 
     </main>
 
     <script src="js/api-config.js"></script>
+    <script src="js/avatar-image.js"></script>
     <script src="js/user-dashboard.js"></script>
 </body>
 </html>

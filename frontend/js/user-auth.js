@@ -8,6 +8,7 @@ const authNotice = document.getElementById("auth-notice");
 const authThemeToggle = document.getElementById("auth-theme-toggle");
 const authThemeColor = document.querySelector('meta[name="theme-color"]');
 const userSessionKey = "dayflow-user-session";
+const sessionTokenKey = "session_token";
 const apiBaseUrl = window.DAYFLOW_API_BASE_URL;
 
 if (localStorage.getItem("dayflow-theme") === "dark") {
@@ -78,6 +79,17 @@ document.querySelectorAll(".auth-password-toggle").forEach(button => {
 const registerPassword = document.getElementById("register-password");
 const registerPasswordConfirm =
     document.getElementById("register-password-confirm");
+const registerOtpField = document.getElementById("register-otp-field");
+const registerOtpInput = document.getElementById("register-otp");
+const registerSubmitButton = document.getElementById("register-submit");
+const registerResendButton = document.getElementById("register-resend-otp");
+const registerDetails = [
+    document.getElementById("register-name"),
+    document.getElementById("register-email"),
+    registerPassword,
+    registerPasswordConfirm
+];
+let registerOtpRequested = false;
 
 function validatePasswordConfirmation() {
     const doesNotMatch = registerPasswordConfirm.value &&
@@ -120,38 +132,78 @@ async function submitAuthRequest(path, payload) {
     return result;
 }
 
-async function handleAuthSubmit(event, isRegister) {
+function saveUserSession(result) {
+    const sessionToken = result.session_token || result.token;
+    if (!sessionToken || !result.user || result.user.role !== "user") {
+        throw new Error("Akun ini tidak diizinkan masuk sebagai pengguna.");
+    }
+
+    localStorage.setItem(sessionTokenKey, sessionToken);
+    localStorage.setItem(userSessionKey, JSON.stringify({
+        session_token: sessionToken,
+        token: sessionToken,
+        user: result.user
+    }));
+    window.location.replace("index.html");
+}
+
+function registrationPayload() {
+    return {
+        nama: document.getElementById("register-name").value.trim(),
+        email: document.getElementById("register-email").value.trim(),
+        password: registerPassword.value
+    };
+}
+
+function setOtpRequested(isRequested) {
+    registerOtpRequested = isRequested;
+    registerOtpField.hidden = !isRequested;
+    registerOtpInput.required = isRequested;
+    registerDetails.forEach(input => {
+        input.disabled = isRequested;
+    });
+    registerSubmitButton.textContent = isRequested
+        ? "Verifikasi & Buat Akun"
+        : "Kirim Kode OTP";
+}
+
+async function requestRegistrationOtp() {
+    registerSubmitButton.disabled = true;
+    registerResendButton.disabled = true;
+    authNotice.hidden = true;
+    try {
+        const result = await submitAuthRequest(
+            "/api/register/request-otp",
+            registrationPayload()
+        );
+        setOtpRequested(true);
+        registerOtpInput.value = "";
+        showAuthMessage(
+            result.message || "Kode OTP telah dikirim ke alamat email Anda."
+        );
+    } catch (error) {
+        showAuthMessage(error.message);
+    } finally {
+        registerSubmitButton.disabled = false;
+        registerResendButton.disabled = false;
+    }
+}
+
+async function handleLoginSubmit(event) {
     event.preventDefault();
     const form = event.currentTarget;
     const submitButton = form.querySelector('button[type="submit"]');
     submitButton.disabled = true;
     authNotice.hidden = true;
 
-    const payload = isRegister
-        ? {
-            nama: document.getElementById("register-name").value.trim(),
-            email: document.getElementById("register-email").value.trim(),
-            password: document.getElementById("register-password").value
-        }
-        : {
-            email: document.getElementById("login-email").value.trim(),
-            password: document.getElementById("login-password").value
-        };
+    const payload = {
+        email: document.getElementById("login-email").value.trim(),
+        password: document.getElementById("login-password").value
+    };
 
     try {
-        const result = await submitAuthRequest(
-            isRegister ? "/api/register" : "/api/login",
-            payload
-        );
-        if (!result.token || !result.user || result.user.role !== "user") {
-            throw new Error("Akun ini tidak diizinkan masuk sebagai pengguna.");
-        }
-
-        localStorage.setItem(userSessionKey, JSON.stringify({
-            token: result.token,
-            user: result.user
-        }));
-        window.location.replace("index.html");
+        const result = await submitAuthRequest("/api/login", payload);
+        saveUserSession(result);
     } catch (error) {
         showAuthMessage(error.message);
     } finally {
@@ -159,10 +211,41 @@ async function handleAuthSubmit(event, isRegister) {
     }
 }
 
+async function handleRegisterSubmit(event) {
+    event.preventDefault();
+    if (!registerOtpRequested) {
+        await requestRegistrationOtp();
+        return;
+    }
+
+    registerSubmitButton.disabled = true;
+    authNotice.hidden = true;
+    try {
+        const result = await submitAuthRequest(
+            "/api/register/verify-otp",
+            {
+                email: document.getElementById("register-email").value.trim(),
+                otp: registerOtpInput.value.trim()
+            }
+        );
+        saveUserSession(result);
+    } catch (error) {
+        showAuthMessage(error.message);
+    } finally {
+        registerSubmitButton.disabled = false;
+    }
+}
+
+registerOtpInput.addEventListener("input", function() {
+    this.value = this.value.replace(/\D/g, "").slice(0, 6);
+});
+
+registerResendButton.addEventListener("click", requestRegistrationOtp);
+
 loginForm.addEventListener("submit", function(event) {
-    handleAuthSubmit(event, false);
+    handleLoginSubmit(event);
 });
 
 registerForm.addEventListener("submit", function(event) {
-    handleAuthSubmit(event, true);
+    handleRegisterSubmit(event);
 });
