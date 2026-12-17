@@ -1,16 +1,32 @@
+#define CPPHTTPLIB_THREAD_POOL_COUNT 8
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
-#define CPPHTTPLIB_THREAD_POOL_COUNT 8
 #ifndef _WIN32_WINNT
 #define _WIN32_WINNT 0x0601
 #endif
-
 #include <winsock2.h>
 #include <windows.h>
+#else
+#include <openssl/evp.h>
+#include <openssl/rand.h>
+#include <csignal>
+#include <filesystem>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/types.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <spawn.h>
+#endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
+#include <climits>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -32,6 +48,10 @@
 using json = nlohmann::json;
 using Statement = std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 
+#ifndef _WIN32
+extern char** environ;
+#endif
+
 namespace {
 
 const char* kAdminEmail = "admin@dayflow.com";
@@ -40,9 +60,9 @@ const char* kPreviousAdminPassword = "admin123";
 const char* kSmtpEmail = "dayflowadmin@gmail.com";
 const char* kBrevoApiKey = "isi_apikey_brevo_kamu";
 const char* kPasswordScheme = "pbkdf2_sha256";
-const ULONG kPasswordIterations = 120000;
-const ULONG kSaltLength = 16;
-const ULONG kPasswordHashLength = 32;
+const uint32_t kPasswordIterations = 120000;
+const uint32_t kSaltLength = 16;
+const uint32_t kPasswordHashLength = 32;
 const unsigned int kMaxLoginAttempts = 5;
 const unsigned int kMaxOtpRequests = 5;
 const std::chrono::seconds kRateLimitWindow(600);
@@ -63,6 +83,9 @@ bool g_reminderStopRequested = false;
 std::thread g_reminderThread;
 std::mutex g_activeServerMutex;
 httplib::Server* g_activeServer = NULL;
+#ifndef _WIN32
+volatile std::sig_atomic_t g_terminationSignal = 0;
+#endif
 
 struct Session {
     sqlite3_int64 userId;
@@ -93,6 +116,7 @@ struct RateLimitWindow {
 std::map<std::string, RateLimitWindow> g_loginRateLimits;
 std::map<std::string, RateLimitWindow> g_otpRateLimits;
 
+#ifdef _WIN32
 class WindowsCrypto {
 public:
     typedef LONG(WINAPI* OpenAlgorithmFn)(void**, LPCWSTR, LPCWSTR, ULONG);
@@ -130,16 +154,16 @@ public:
             random_ != NULL && derive_ != NULL;
     }
 
-    bool randomBytes(unsigned char* output, ULONG length) const {
+    bool randomBytes(unsigned char* output, uint32_t length) const {
         return ready() && random_(NULL, output, length, 0x00000002) >= 0;
     }
 
     bool derivePassword(
         const std::string& password,
         const unsigned char* salt,
-        ULONG saltLength,
+        uint32_t saltLength,
         unsigned char* output,
-        ULONG outputLength) const {
+        uint32_t outputLength) const {
         if (!ready() || password.size() > 4096) {
             return false;
         }
@@ -186,6 +210,37 @@ private:
 };
 
 WindowsCrypto g_crypto;
+#else
+class OpenSslCrypto {
+public:
+    bool ready() const {
+        return true;
+    }
+
+    bool randomBytes(unsigned char* output, uint32_t length) const {
+        return length <= static_cast<uint32_t>(INT_MAX) &&
+            RAND_bytes(output, static_cast<int>(length)) == 1;
+    }
+
+    bool derivePassword(
+        const std::string& password,
+        const unsigned char* salt,
+        uint32_t saltLength,
+        unsigned char* output,
+        uint32_t outputLength) const {
+        return password.size() <= static_cast<size_t>(INT_MAX) &&
+            saltLength <= static_cast<uint32_t>(INT_MAX) &&
+            outputLength <= static_cast<uint32_t>(INT_MAX) &&
+            PKCS5_PBKDF2_HMAC(
+                password.data(), static_cast<int>(password.size()),
+                salt, static_cast<int>(saltLength),
+                static_cast<int>(kPasswordIterations), EVP_sha256(),
+                static_cast<int>(outputLength), output) == 1;
+    }
+};
+
+OpenSslCrypto g_crypto;
+#endif
 
 std::string trim(const std::string& value) {
     std::string::size_type begin = 0;
@@ -315,7 +370,7 @@ bool verifyPassword(
 
     unsigned char actual[kPasswordHashLength];
     if (!g_crypto.derivePassword(
-            password, salt.data(), static_cast<ULONG>(salt.size()),
+            password, salt.data(), static_cast<uint32_t>(salt.size()),
             actual, kPasswordHashLength)) {
         return false;
     }
@@ -360,10 +415,20 @@ bool createOtpCode(std::string& code) {
     return false;
 }
 
+std::string brevoApiKey() {
+    const char* configuredKey = std::getenv("BREVO_API_KEY");
+    if (configuredKey != NULL && configuredKey[0] != '\0') {
+        return configuredKey;
+    }
+    return kBrevoApiKey;
+}
+
 bool brevoConfigurationReady() {
-    std::string apiKey = kBrevoApiKey;
+    const std::string apiKey = brevoApiKey();
     return validEmail(kSmtpEmail) &&
-        !apiKey.empty() && apiKey != "ISI_API_KEY_BREVO_KAMU";
+        !apiKey.empty() &&
+        apiKey != "ISI_API_KEY_BREVO_KAMU" &&
+        apiKey != "isi_apikey_brevo_kamu";
 }
 
 std::string escapeCurlConfigValue(const std::string& value) {
@@ -378,6 +443,7 @@ std::string escapeCurlConfigValue(const std::string& value) {
     return escaped;
 }
 
+#ifdef _WIN32
 std::string quoteWindowsArgument(const std::string& value) {
     std::string quoted = "\"";
     size_t backslashes = 0;
@@ -398,6 +464,7 @@ std::string quoteWindowsArgument(const std::string& value) {
     quoted.push_back('"');
     return quoted;
 }
+#endif
 
 bool writeTemporaryBrevoJson(
     const std::string& name,
@@ -406,6 +473,21 @@ bool writeTemporaryBrevoJson(
     const std::string& htmlContent,
     std::string& path,
     std::string& error) {
+    json payload;
+    payload["sender"] = json{
+        {"name", "DayFlow"},
+        {"email", kSmtpEmail}
+    };
+    payload["to"] = json::array({
+        json{
+            {"email", recipient},
+            {"name", name}
+        }
+    });
+    payload["subject"] = subject;
+    payload["htmlContent"] = htmlContent;
+
+#ifdef _WIN32
     char temporaryDirectory[MAX_PATH];
     DWORD directoryLength =
         GetTempPathA(MAX_PATH, temporaryDirectory);
@@ -421,21 +503,6 @@ bool writeTemporaryBrevoJson(
         return false;
     }
     path = temporaryFile;
-
-    json payload;
-    payload["sender"] = json{
-        {"name", "DayFlow"},
-        {"email", kSmtpEmail}
-    };
-    payload["to"] = json::array({
-        json{
-            {"email", recipient},
-            {"name", name}
-        }
-    });
-    payload["subject"] = subject;
-    payload["htmlContent"] = htmlContent;
-
     std::ofstream payloadFile(
         path.c_str(), std::ios::out | std::ios::binary);
     if (!payloadFile) {
@@ -450,13 +517,43 @@ bool writeTemporaryBrevoJson(
         error = "Gagal menyimpan JSON email verifikasi.";
         return false;
     }
+#else
+    char temporaryFile[] = "/tmp/dayflow-email-XXXXXX";
+    int file = mkstemp(temporaryFile);
+    if (file < 0) {
+        error = "Tidak dapat membuat file email sementara.";
+        return false;
+    }
+    path = temporaryFile;
+    const std::string serialized = payload.dump();
+    size_t offset = 0;
+    while (offset < serialized.size()) {
+        ssize_t written = write(
+            file, serialized.data() + offset, serialized.size() - offset);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            close(file);
+            unlink(path.c_str());
+            error = "Gagal menyimpan JSON email verifikasi.";
+            return false;
+        }
+        offset += static_cast<size_t>(written);
+    }
+    if (close(file) != 0) {
+        unlink(path.c_str());
+        error = "Gagal menyimpan JSON email verifikasi.";
+        return false;
+    }
+#endif
     return true;
 }
 
 void printCurlErrorOutput(const std::string& path) {
     std::ifstream output(path.c_str(), std::ios::in | std::ios::binary);
     if (!output) {
-        std::cerr << "Tidak dapat membaca output error curl.exe." << std::endl;
+        std::cerr << "Tidak dapat membaca output error curl." << std::endl;
         return;
     }
 
@@ -464,11 +561,11 @@ void printCurlErrorOutput(const std::string& path) {
     contents << output.rdbuf();
     std::string text = contents.str();
     if (text.empty()) {
-        std::cerr << "curl.exe tidak memberikan detail error tambahan."
+        std::cerr << "curl tidak memberikan detail error tambahan."
                   << std::endl;
         return;
     }
-    std::cerr << "Output error curl.exe:" << std::endl << text;
+    std::cerr << "Output error curl:" << std::endl << text;
 }
 
 bool sendBrevoEmail(
@@ -478,7 +575,7 @@ bool sendBrevoEmail(
     const std::string& htmlContent,
     std::string& error) {
     if (!brevoConfigurationReady()) {
-        error = "Konfigurasi Brevo API belum diisi di backend/main.cpp.";
+        error = "Konfigurasi Brevo belum tersedia. Atur BREVO_API_KEY di environment.";
         return false;
     }
 
@@ -488,13 +585,15 @@ bool sendBrevoEmail(
         return false;
     }
 
+    const std::string apiKey = brevoApiKey();
     const std::string curlConfig =
         "url = \"https://api.brevo.com/v3/smtp/email\"\n"
         "header = \"accept: application/json\"\n"
         "header = \"api-key: " +
-        escapeCurlConfigValue(kBrevoApiKey) +
+        escapeCurlConfigValue(apiKey) +
         "\"\n"
         "header = \"content-type: application/json\"\n";
+#ifdef _WIN32
     std::string command =
         "curl.exe -s -S -f --ssl-no-revoke --connect-timeout 15 "
         "--max-time 25 -X POST --config - --data-binary @" +
@@ -626,6 +725,126 @@ bool sendBrevoEmail(
         return false;
     }
     return true;
+#else
+    char configTemplate[] = "/tmp/dayflow-curl-config-XXXXXX";
+    int configFile = mkstemp(configTemplate);
+    if (configFile < 0) {
+        unlink(payloadPath.c_str());
+        error = "Tidak dapat membuat konfigurasi sementara curl.";
+        return false;
+    }
+    const std::string configPath = configTemplate;
+    size_t configOffset = 0;
+    bool configWritten = true;
+    while (configOffset < curlConfig.size()) {
+        ssize_t written = write(
+            configFile, curlConfig.data() + configOffset,
+            curlConfig.size() - configOffset);
+        if (written < 0 && errno == EINTR) {
+            continue;
+        }
+        if (written <= 0) {
+            configWritten = false;
+            break;
+        }
+        configOffset += static_cast<size_t>(written);
+    }
+    if (close(configFile) != 0) {
+        configWritten = false;
+    }
+    if (!configWritten) {
+        unlink(configPath.c_str());
+        unlink(payloadPath.c_str());
+        error = "Gagal menyimpan konfigurasi sementara curl.";
+        return false;
+    }
+
+    char outputTemplate[] = "/tmp/dayflow-curl-output-XXXXXX";
+    int outputFile = mkstemp(outputTemplate);
+    if (outputFile < 0) {
+        unlink(configPath.c_str());
+        unlink(payloadPath.c_str());
+        error = "Tidak dapat membuat file output sementara curl.";
+        return false;
+    }
+    const std::string outputPath = outputTemplate;
+
+    const std::string payloadArgument = "@" + payloadPath;
+    char* arguments[] = {
+        const_cast<char*>("curl"),
+        const_cast<char*>("-s"),
+        const_cast<char*>("-S"),
+        const_cast<char*>("-f"),
+        const_cast<char*>("--connect-timeout"),
+        const_cast<char*>("15"),
+        const_cast<char*>("--max-time"),
+        const_cast<char*>("25"),
+        const_cast<char*>("-X"),
+        const_cast<char*>("POST"),
+        const_cast<char*>("--config"),
+        const_cast<char*>(configPath.c_str()),
+        const_cast<char*>("--data-binary"),
+        const_cast<char*>(payloadArgument.c_str()),
+        NULL
+    };
+    posix_spawn_file_actions_t actions;
+    int actionsResult = posix_spawn_file_actions_init(&actions);
+    const bool actionsInitialized = actionsResult == 0;
+    if (actionsResult == 0) {
+        actionsResult = posix_spawn_file_actions_adddup2(
+            &actions, outputFile, STDOUT_FILENO);
+    }
+    if (actionsResult == 0) {
+        actionsResult = posix_spawn_file_actions_adddup2(
+            &actions, outputFile, STDERR_FILENO);
+    }
+    if (actionsResult == 0) {
+        actionsResult = posix_spawn_file_actions_addclose(&actions, outputFile);
+    }
+    pid_t child = -1;
+    if (actionsResult == 0) {
+        actionsResult = posix_spawnp(
+            &child, "curl", &actions, NULL, arguments, environ);
+    }
+    if (actionsInitialized) {
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(outputFile);
+    int exitStatus = -1;
+    if (actionsResult != 0) {
+        error = "Tidak dapat menjalankan curl.";
+    } else {
+        pid_t waited;
+        do {
+            waited = waitpid(child, &exitStatus, 0);
+        } while (waited < 0 && errno == EINTR);
+        if (waited < 0) {
+            error = "Tidak dapat menunggu proses curl.";
+        }
+    }
+
+    const bool requestSucceeded =
+        actionsResult == 0 && WIFEXITED(exitStatus) &&
+        WEXITSTATUS(exitStatus) == 0;
+    if (!requestSucceeded) {
+        printCurlErrorOutput(outputPath);
+    }
+    unlink(outputPath.c_str());
+    unlink(configPath.c_str());
+    unlink(payloadPath.c_str());
+
+    if (actionsResult != 0 || (actionsResult == 0 && !WIFEXITED(exitStatus))) {
+        if (error.empty()) {
+            error = "Proses curl berhenti sebelum pengiriman email selesai.";
+        }
+        return false;
+    }
+    if (!requestSucceeded) {
+        error = "curl gagal mengirim email verifikasi melalui Brevo.";
+        return false;
+    }
+    return true;
+#endif
 }
 
 bool sendOtpEmail(
@@ -642,6 +861,7 @@ bool sendOtpEmail(
 }
 
 std::string joinPath(const std::string& left, const std::string& right) {
+#ifdef _WIN32
     if (left.empty()) {
         return right;
     }
@@ -650,9 +870,13 @@ std::string joinPath(const std::string& left, const std::string& right) {
         return left + right;
     }
     return left + "\\" + right;
+#else
+    return (std::filesystem::path(left) / right).string();
+#endif
 }
 
 std::string parentPath(const std::string& path) {
+#ifdef _WIN32
     std::string::size_type separator = path.find_last_of("\\/");
     if (separator == std::string::npos) {
         return "";
@@ -661,15 +885,24 @@ std::string parentPath(const std::string& path) {
         return path.substr(0, 1);
     }
     return path.substr(0, separator);
+#else
+    return std::filesystem::path(path).parent_path().string();
+#endif
 }
 
 bool isDirectory(const std::string& path) {
+#ifdef _WIN32
     DWORD attributes = GetFileAttributesA(path.c_str());
     return attributes != INVALID_FILE_ATTRIBUTES &&
         (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+#else
+    std::error_code error;
+    return std::filesystem::is_directory(path, error) && !error;
+#endif
 }
 
 bool ensureDirectoryExists(const std::string& path) {
+#ifdef _WIN32
     if (path.empty() || path == parentPath(path)) {
         return false;
     }
@@ -686,21 +919,51 @@ bool ensureDirectoryExists(const std::string& path) {
         return true;
     }
     return GetLastError() == ERROR_ALREADY_EXISTS && isDirectory(path);
+#else
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code error;
+    if (std::filesystem::is_directory(path, error)) {
+        return true;
+    }
+    error.clear();
+    return std::filesystem::create_directories(path, error) ||
+        (!error && isDirectory(path));
+#endif
+}
+
+bool removeFile(const std::string& path) {
+#ifdef _WIN32
+    return DeleteFileA(path.c_str()) != 0;
+#else
+    return unlink(path.c_str()) == 0;
+#endif
 }
 
 std::string currentDirectory() {
+#ifdef _WIN32
     char path[MAX_PATH];
     DWORD length = GetCurrentDirectoryA(MAX_PATH, path);
     return length > 0 && length < MAX_PATH ? std::string(path, length) : ".";
+#else
+    std::error_code error;
+    const std::filesystem::path path = std::filesystem::current_path(error);
+    return error ? "." : path.string();
+#endif
 }
 
 std::string executableDirectory() {
+#ifdef _WIN32
     char path[MAX_PATH];
     DWORD length = GetModuleFileNameA(NULL, path, MAX_PATH);
     if (length == 0 || length >= MAX_PATH) {
         return "";
     }
     return parentPath(std::string(path, length));
+#else
+    return currentDirectory();
+#endif
 }
 
 std::string findProjectRoot() {
@@ -959,9 +1222,7 @@ bool ensureColumnExists(
 
 bool initializeDatabase(const std::string& root) {
     std::string databaseDirectory = joinPath(root, "database");
-    if (!isDirectory(databaseDirectory) &&
-        !CreateDirectoryA(databaseDirectory.c_str(), NULL) &&
-        GetLastError() != ERROR_ALREADY_EXISTS) {
+    if (!ensureDirectoryExists(databaseDirectory)) {
         std::cerr << "Tidak dapat membuat direktori database: "
                   << databaseDirectory << std::endl;
         return false;
@@ -1002,9 +1263,13 @@ bool initializeDatabase(const std::string& root) {
     std::string schema;
     std::string schemaPath = joinPath(databaseDirectory, "schema.sql");
     if (!readFile(schemaPath, schema)) {
-        std::cerr << "Tidak dapat membaca schema SQLite: "
-                  << schemaPath << std::endl;
-        return false;
+        const std::string bundledSchemaPath = joinPath(root, "schema.sql");
+        if (!readFile(bundledSchemaPath, schema)) {
+            std::cerr << "Tidak dapat membaca schema SQLite dari "
+                      << schemaPath << " atau " << bundledSchemaPath
+                      << std::endl;
+            return false;
+        }
     }
     result = sqlite3_exec(g_database, schema.c_str(), NULL, NULL, &error);
     if (result != SQLITE_OK) {
@@ -1637,6 +1902,7 @@ void stopReminderWorker() {
     }
 }
 
+#ifdef _WIN32
 BOOL WINAPI handleServerConsoleControl(DWORD controlType) {
     if (controlType != CTRL_C_EVENT &&
         controlType != CTRL_BREAK_EVENT &&
@@ -1652,6 +1918,11 @@ BOOL WINAPI handleServerConsoleControl(DWORD controlType) {
     }
     return TRUE;
 }
+#else
+void handleServerTerminationSignal(int) {
+    g_terminationSignal = 1;
+}
+#endif
 
 bool reserveOtpRequest(
     const std::string& email,
@@ -1760,6 +2031,7 @@ bool saveAvatarFile(
         }
         filename = hexEncode(random, sizeof(random)) + extension;
         const std::string path = joinPath(g_avatarDirectory, filename);
+#ifdef _WIN32
         HANDLE file = CreateFileA(
             path.c_str(), GENERIC_WRITE, 0, NULL, CREATE_NEW,
             FILE_ATTRIBUTE_NORMAL, NULL);
@@ -1784,6 +2056,39 @@ bool saveAvatarFile(
             return false;
         }
         return true;
+#else
+        int file = open(
+            path.c_str(), O_WRONLY | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
+        if (file < 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            filename.clear();
+            return false;
+        }
+
+        size_t offset = 0;
+        bool writeSucceeded = true;
+        while (offset < content.size()) {
+            ssize_t written = write(
+                file, content.data() + offset, content.size() - offset);
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            if (written <= 0) {
+                writeSucceeded = false;
+                break;
+            }
+            offset += static_cast<size_t>(written);
+        }
+        bool closeSucceeded = close(file) == 0;
+        if (!writeSucceeded || !closeSucceeded) {
+            unlink(path.c_str());
+            filename.clear();
+            return false;
+        }
+        return true;
+#endif
     }
     filename.clear();
     return false;
@@ -1818,9 +2123,13 @@ void removeAvatarFile(const std::string& avatarUrl) {
     const std::string path = joinPath(
         g_avatarDirectory, avatarUrl.substr(std::string(
             "/uploads/avatars/").size()));
-    if (!DeleteFileA(path.c_str())) {
+    if (!removeFile(path)) {
+#ifdef _WIN32
         const DWORD error = GetLastError();
         if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
+#else
+        if (errno != ENOENT) {
+#endif
             std::cerr << "Tidak dapat menghapus foto profil lama: "
                       << path << std::endl;
         }
@@ -2187,8 +2496,7 @@ void registerRoutes(httplib::Server& server) {
                         update.get(), 2, session.userId) != SQLITE_OK ||
                     sqlite3_step(update.get()) != SQLITE_DONE ||
                     sqlite3_changes(g_database) != 1) {
-                    DeleteFileA(joinPath(
-                        g_avatarDirectory, filename).c_str());
+                    removeFile(joinPath(g_avatarDirectory, filename));
                     sendError(response, 500, "Foto profil gagal diperbarui.");
                     return;
                 }
@@ -2961,9 +3269,24 @@ void registerRoutes(httplib::Server& server) {
 
 int main() {
     if (!g_crypto.ready()) {
-        std::cerr << "Windows CNG (bcrypt.dll) is required for password security."
+        std::cerr << "Secure cryptographic support is required for password security."
                   << std::endl;
         return 1;
+    }
+
+    int port = 8080;
+    const char* portValue = std::getenv("PORT");
+    if (portValue != NULL && portValue[0] != '\0') {
+        errno = 0;
+        char* end = NULL;
+        long parsedPort = std::strtol(portValue, &end, 10);
+        if (errno == ERANGE || end == portValue || *end != '\0' ||
+            parsedPort < 1 || parsedPort > 65535) {
+            std::cerr << "Variabel PORT harus berupa angka antara 1 dan 65535."
+                      << std::endl;
+            return 1;
+        }
+        port = static_cast<int>(parsedPort);
     }
 
     std::string root = findProjectRoot();
@@ -3015,18 +3338,39 @@ int main() {
         std::lock_guard<std::mutex> lock(g_activeServerMutex);
         g_activeServer = &server;
     }
+#ifdef _WIN32
     BOOL consoleHandlerRegistered =
         SetConsoleCtrlHandler(handleServerConsoleControl, TRUE);
     if (!consoleHandlerRegistered) {
         std::cerr << "Tidak dapat mendaftarkan handler penghentian server."
                   << std::endl;
     }
+#else
+    std::signal(SIGINT, handleServerTerminationSignal);
+    std::signal(SIGTERM, handleServerTerminationSignal);
+    std::atomic<bool> stopShutdownMonitor(false);
+    std::thread shutdownMonitor([&server, &stopShutdownMonitor]() {
+        while (!g_terminationSignal && !stopShutdownMonitor.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (g_terminationSignal) {
+            server.stop();
+        }
+    });
+#endif
 
-    std::cout << "DayFlow API berjalan di http://0.0.0.0:8080" << std::endl;
-    bool listening = server.listen("0.0.0.0", 8080);
+    std::cout << "DayFlow API berjalan di http://0.0.0.0:" << port << std::endl;
+    bool listening = server.listen("0.0.0.0", port);
+#ifdef _WIN32
     if (consoleHandlerRegistered) {
         SetConsoleCtrlHandler(handleServerConsoleControl, FALSE);
     }
+#else
+    stopShutdownMonitor.store(true);
+    if (shutdownMonitor.joinable()) {
+        shutdownMonitor.join();
+    }
+#endif
     {
         std::lock_guard<std::mutex> lock(g_activeServerMutex);
         g_activeServer = NULL;
@@ -3034,7 +3378,8 @@ int main() {
     stopReminderWorker();
 
     if (!listening) {
-        std::cerr << "Gagal menjalankan server di port 8080." << std::endl;
+        std::cerr << "Gagal menjalankan server di port " << port << "."
+                  << std::endl;
         sqlite3_close(g_database);
         g_database = NULL;
         return 1;

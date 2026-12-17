@@ -19,7 +19,7 @@ DayFlow membantu pengguna mencatat aktivitas harian dan mengelola tugas melalui 
 
 ## Arsitektur dan Teknologi
 
-- **Backend:** C++17, [cpp-httplib](https://github.com/yhirose/cpp-httplib), dan [nlohmann/json](https://github.com/nlohmann/json).
+- **Backend:** C++17, [cpp-httplib](https://github.com/yhirose/cpp-httplib), dan [nlohmann/json](https://github.com/nlohmann/json); BCrypt di Windows dan OpenSSL di Linux.
 - **Database:** SQLite3.
 - **Frontend:** HTML5, CSS3, dan Vanilla JavaScript.
 - **Pengiriman OTP:** Brevo Transactional Email API melalui HTTPS.
@@ -30,6 +30,7 @@ Backend menyimpan data aplikasi di `database/dayflow.db`. Data aktivitas dan tug
 
 ```text
 DayFlow/
+├── Dockerfile          # Image deployment for Linux hosts such as Render
 ├── backend/
 │   ├── include/       # Header dependency (cpp-httplib, SQLite, nlohmann/json)
 │   ├── src/            # Implementasi SQLite yang dikompilasi bersama backend
@@ -51,7 +52,7 @@ File `database/dayflow.db` dibuat oleh backend jika belum tersedia dan tidak per
 
 1. Pasang MinGW-w64 dengan GCC/G++ yang mendukung C++17 dan varian POSIX thread.
 2. Pastikan `gcc`, `g++`, dan `curl.exe` tersedia di `PATH`.
-3. Siapkan API key Brevo secara lokal pada konfigurasi `kBrevoApiKey` di `backend/main.cpp`. Alamat pengirim `dayflowadmin@gmail.com` harus diizinkan atau diverifikasi di akun Brevo.
+3. Siapkan API key Brevo secara lokal pada konfigurasi backend atau melalui environment variable `BREVO_API_KEY`. Alamat pengirim `dayflowadmin@gmail.com` harus diizinkan atau diverifikasi di akun Brevo.
 4. Jangan menaruh API key di README, dokumentasi publik, atau commit Git. Pengiriman OTP memerlukan koneksi keluar HTTPS ke `api.brevo.com` pada port `443`.
 
 ## Menjalankan Secara Lokal
@@ -74,6 +75,12 @@ Server berjalan pada port `8080`, membuat database jika belum ada, memuat skema,
 
 - **User:** `http://localhost:8080/auth.html` (atau buka `http://localhost:8080/`).
 - **Administrator:** `http://localhost:8080/admin-login.html`.
+
+### Deploy dengan Docker di Render
+
+Render dapat membangun image dari `Dockerfile` di root repository. Backend mendengarkan port dari environment variable `PORT` (default `8080`) dan memakai `BREVO_API_KEY` dari environment Render jika pengiriman email OTP/pengingat diaktifkan. Jangan menyimpan API key di image atau repository.
+
+SQLite dan avatar disimpan di `/app/database`. Karena filesystem container Render bersifat sementara tanpa persistent disk, pasang disk Render pada `/app/database` agar akun, aktivitas, tugas, dan foto profil tetap ada setelah deploy atau restart.
 
 ### Live Server (Opsional)
 
